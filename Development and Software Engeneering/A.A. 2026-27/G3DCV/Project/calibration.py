@@ -67,7 +67,7 @@ def calibration():
 
         if len(output) >= 20:
             error, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-                objpoints, output, (width, height), None, None
+                objpoints, output, (width, height), None, None, flags=cv2.CALIB_ZERO_TANGENT_DIST
             )
             # saving data
             #python format
