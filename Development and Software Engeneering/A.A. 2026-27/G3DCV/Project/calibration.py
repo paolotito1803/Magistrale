@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import cv2
 
@@ -6,13 +8,15 @@ def calibration():
 
     video = cv2.VideoCapture('data/calibration.mp4')
 
-    # idx: counter of the number of frames read so far (used for periodic sampling)
-    idx = 0
+    # num_frame: counter of the number of frames read so far (used for periodic sampling)
+    num_frame = 0
     # step: the interval between one analyzed frame and the next (approximately 40 samples in total for the video)
     step = int(video.get(cv2.CAP_PROP_FRAME_COUNT) // 40)
 
     height = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
     width = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
+    error, K, dist, rvecs, tvecs = 0, 0, 0, 0, 0
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
 
     # output: list of 2D points (in pixels) detected in each valid frame; increases by 1 array for each valid view
     output = []
@@ -29,18 +33,20 @@ def calibration():
     objp[:, 0] = grid_x.ravel()  # flattens the columns (0–8, repeated per row) into column X
     objp[:, 1] = grid_y.ravel()  # flattens the rows (0..5) in column Y
 
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
-
     if not video.isOpened():
         print("error open video")
     else:
         while True:
             ok, frame = video.read()
             if not ok:
-                print("Failed to read a frame")
-                break
-            idx += 1
-            if idx % step == 0:
+                if num_frame < int(video.get(cv2.CAP_PROP_FRAME_COUNT)):
+                    print("Failed to read a frame")
+                    break
+                else:
+                    print("end video")
+                    break
+            num_frame += 1
+            if num_frame % step == 0:
                 # new_frame: 2D grayscale image (height, width) used to find intersections
                 new_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 # inside: a Boolean value of True if all 54 (9, 6) interior angles were found in the frame
@@ -58,15 +64,31 @@ def calibration():
         # dist: vector of lens distortion coefficients (radial and tangential)
         # rvecs: list of rotation vectors (one per valid frame) of the checkerboard relative to the camera
         # tvecs: list of translation vectors (one per valid frame) of the checkerboard relative to the camera
-        error, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-            objpoints, output, (width, height), None, None
-        )
+
+        if len(output) >= 20:
+            error, K, dist, rvecs, tvecs = cv2.calibrateCamera(
+                objpoints, output, (width, height), None, None
+            )
+            # saving data
+            #python format
+            data = np.savez('results/calibration.npz', K = K, dist = dist)
+
+            # json format
+            json_data = {
+                "K" : K.tolist(),
+                "dist" : dist.tolist()
+            }
+
+            with open('results/calibration.json', 'w', encoding = "utf-8") as f:
+                json.dump(json_data, f)
 
         # Debug print: checks the number of views collected, intrinsic parameters, error, distortion, and resolution
-        print(len(output))
-        print(len(objpoints))
-        print(K)
-        print(error, dist, (width, height))
+        print("output = ", len(output))
+        print("objpoints = ", len(objpoints))
+        print("k = ",  K)
+        print("error = ",error)
+        print("dist =", dist)
+        print((width, height))
 
 
 calibration()
