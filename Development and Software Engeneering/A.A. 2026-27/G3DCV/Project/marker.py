@@ -1,6 +1,3 @@
-import argparse
-from pathlib import Path
-
 import cv2
 import numpy as np
 
@@ -8,19 +5,19 @@ VERTEX_LABELS = ["A", "E", "D", "C", "B"]
 
 
 def create_marker_3d():
-    """Costruisce le coordinate 3D [mm] dei 24 marker radiali (passo 15° orario).
+    """Calculates the 3D coordinates [mm] of the 24 radial markers (15° clockwise spacing).
 
-    IMPORTANTE: l'ordine dei vertici e' [A, E, D, C, B] per combaciare con:
-      1. correct_contours() che forza area orientata < 0 in coordinate immagine
-         (x a destra, y in basso) -> verso antiorario nel piano XY visto da +Z;
-      2. sorting_vertexes() che ruota il poligono portando il vertice concavo A in indice 0.
+    IMPORTANT: The vertex order is [A, E, D, C, B] to match:
+      1. `correct_contours()`, which forces the oriented area to be < 0 in image coordinates
+         (x to the right, y at the bottom) -> counterclockwise in the XY plane as viewed from +Z;
+      2. sorting_vertexes(), which rotates the polygon so that the concave vertex A is at index 0.
 
-    Con questo ordine e con -15° per indice il sistema di riferimento e' quello del testo:
-    Z esce dal foglio e la camera si trova a Z > 0 (verificato con solvePnP).
+    With this order and -15° per index, the reference system matches the one described in the text:
+    Z extends off the sheet, and the camera is located at Z > 0 (verified with solvePnP).
     """
     vertices_0 = np.array(
         [
-            [70.0, 0.0, 0.0],  # A (concavo)
+            [70.0, 0.0, 0.0],  # A (concave)
             [65.0, -5.0, 0.0],  # E
             [98.0, -5.0, 0.0],  # D
             [98.0, 5.0, 0.0],  # C
@@ -31,18 +28,18 @@ def create_marker_3d():
 
     dots_0 = np.array(
         [
-            [75.0, 0.0, 0.0],  # D1 (bit 0, piu' vicino ad A)
+            [75.0, 0.0, 0.0],  # D1 (bit 0, nearest at A)
             [79.5, 0.0, 0.0],  # D2 (bit 1)
             [84.0, 0.0, 0.0],  # D3 (bit 2)
             [88.5, 0.0, 0.0],  # D4 (bit 3)
-            [93.0, 0.0, 0.0],  # D5 (bit 4, piu' esterno)
+            [93.0, 0.0, 0.0],  # D5 (bit 4, further out)
         ],
         dtype=np.float32,
     )
 
     markers = {}
     for i in range(24):
-        # Incrementi di 15° in senso orario attorno all'asse Z uscente
+        # Increments of 15° clockwise around the outgoing Z-axis
         theta = np.deg2rad(-i * 15.0)
         c, s = np.cos(theta), np.sin(theta)
         R = np.array(
@@ -62,10 +59,10 @@ def create_marker_3d():
 
 
 def correct_contours(candidates, min_sin_angle=0.05):
-    """Filtra poligoni a 5 vertici verificando verso e singolo vertice concavo.
+    """Filter 5-vertex polygons by checking for a concave vertex.
 
-    In coordinate immagine (x destra, y basso) e con area orientata < 0,
-    un angolo concavo ha prodotto vettoriale cross(e1, e2) > 0.
+    In image coordinates (x = right, y = bottom) and with an oriented area < 0,
+    a concave vertex has a cross product (e1, e2) > 0.
     """
     valid = []
     rejected = []
@@ -113,7 +110,7 @@ def correct_contours(candidates, min_sin_angle=0.05):
 
 
 def sorting_vertexes(valid_markers):
-    """Ruota ogni poligono portando il vertice concavo A in posizione 0 -> [A, E, D, C, B]."""
+    """Rotate each polygon so that the concave vertex A moves to position 0 -> [A, E, D, C, B]."""
     sorted_markers = []
     for pts, idx in valid_markers:
         ordered = np.roll(pts, -idx, axis=0).astype(np.float32)
@@ -121,9 +118,8 @@ def sorting_vertexes(valid_markers):
     return sorted_markers
 
 
-# FIX: finestra di default (5, 5) invece di (3, 3): con (3, 3) i vertici restavano poco precisi
 def refine_corners(gray, sorted_markers, win_size=(5, 5), zero_zone=(-1, -1)):
-    """Raffina i 5 vertici di ciascun marker a precisione sub-pixel."""
+    """Refine the 5 vertices of each marker with sub-pixel precision."""
     refined_markers = []
     shifts = []
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
@@ -138,20 +134,12 @@ def refine_corners(gray, sorted_markers, win_size=(5, 5), zero_zone=(-1, -1)):
     return refined_markers, shifts
 
 
-def decode_marker(
-        gray,
-        refined_markers,
-        W=200,
-        H=50,
-        dot_ts=(0.303, 0.439, 0.576, 0.712, 0.848),
-        patch_r=4,
-        min_contrast=60,
-):
-    """Rettifica il rettangolo [E, D, C, B] e decodifica l'ID binario a 5 bit.
+def decode_marker(gray, refined_markers, W=200, H=50, dot_ts=(0.303, 0.439, 0.576, 0.712, 0.848), patch_r=4, min_contrast=60):
+    """Rectify the rectangle [E, D, C, B] and decode the 5-bit binary ID.
 
-    Posizioni normalizzate dot_ts = (x_dot - 65) / (98 - 65) per x = [75, 79.5, 84, 88.5, 93] mm.
-    Convenzione progetto: puntino bianco (cerchio presente, m > thresh) = 0;
-    puntino nero (cerchio assente, m <= thresh) = 1.
+    Normalized positions dot_ts = (x_dot - 65) / (98 - 65) for x = [75, 79.5, 84, 88.5, 93] mm.
+    Project convention: white dot (circle present, m > thresh) = 0;
+    black dot (circle absent, m <= thresh) = 1.
     """
     dst = np.array(
         [
@@ -172,8 +160,8 @@ def decode_marker(
         H_mat = cv2.getPerspectiveTransform(src, dst)
         strip = cv2.warpPerspective(gray, H_mat, (W, H))
 
-        # Il 15° percentile della zona interna cade sempre sul nero della marca
-        # (anche nel marker 0 che ha tutti e 5 i cerchi bianchi, che occupano ~18% dell'area)
+        # The 15th percentile of the inner area always falls within the black portion of the mark
+        # (even in marker 0, which has all 5 white circles, occupying ~18% of the area)
         inner = strip[6: H - 6, int(0.20 * W): W - 6]
         v_bg = float(np.percentile(inner, 15))
         thresh = v_bg + min_contrast
@@ -193,7 +181,7 @@ def decode_marker(
             means.append(round(m))
             bits.append(b)
 
-            # Verde = 0 (cerchio bianco rilevato), Rosso = 1 (nero/assente)
+            # Green = 0 (white circle detected), Red = 1 (black/absent)
             color = (0, 255, 0) if b == 0 else (0, 0, 255)
             cv2.rectangle(
                 row_vis,
@@ -203,31 +191,15 @@ def decode_marker(
                 1,
             )
 
-        # bit 0 = D1 (piu' vicino al vertice concavo A)
+        # bit 0 = D1 (closest to the concave vertex A)
         marker_id = sum(b << k for k, b in enumerate(bits))
         results.append((marker_id, bits, means, v_bg))
 
-        row_vis = cv2.copyMakeBorder(
-            row_vis, 0, 0, 0, 270, cv2.BORDER_CONSTANT, value=(30, 30, 30)
-        )
-        cv2.putText(
-            row_vis,
-            f"ID={marker_id:2d} {bits} bg={v_bg:.0f}",
-            (W + 8, 20),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (255, 255, 255),
-            1,
-        )
-        cv2.putText(
-            row_vis,
-            f"m={means}",
-            (W + 8, 39),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
-            (200, 200, 200),
-            1,
-        )
+        row_vis = cv2.copyMakeBorder(row_vis, 0, 0, 0, 270, cv2.BORDER_CONSTANT, value=(30, 30, 30))
+        cv2.putText(row_vis, f"ID={marker_id:2d} {bits} bg={v_bg:.0f}", (W + 8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+
+        cv2.putText(row_vis, f"m={means}", (W + 8, 39), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 200, 200), 1)
+
         debug_rows.append(row_vis)
 
     mosaic = np.vstack(debug_rows) if debug_rows else None
@@ -235,17 +207,17 @@ def decode_marker(
 
 
 def filter_inconsistent_marks(cands, markers, ransac_thr=5.0, max_mark_err=8.0):
-    """Scarta le marche i cui vertici non sono coerenti con le altre.
+    """Discard the markers whose vertices are inconsistent with the others.
 
-    Un poligono sull'oggetto (o sulla tazza) puo' avere 5 vertici, un vertice concavo e persino
-    decodificarsi con un ID valido e non ancora visto: non e' un duplicato e passa i controlli
-    precedenti, ma rovina la posa. Tutte le marche vere stanno sullo stesso piano, quindi i
-    loro vertici devono essere spiegati da UNA sola omografia (piano del marker -> immagine).
-    Si stima l'omografia con RANSAC e si scartano le marche con errore RMS > max_mark_err [px].
+    A polygon on the object (or on the cup) may have 5 vertices, a concave vertex, and even
+    be decoded with a valid ID that hasn’t been seen yet: it isn’t a duplicate and passes the
+    previous checks, but it ruins the pose. All valid markers lie on the same plane, so
+    their vertices must be described by a single homography (marker plane → image).
+    The homography is estimated using RANSAC, and markers with an RMS error > max_mark_err [px] are discarded.
 
-    cands: lista di (pts 5x2, marker_id). Restituisce (accettate, scartate) con
-    scartate = lista di (pts, marker_id, "INC").
-    max_mark_err <= 0 disattiva il controllo; servono almeno 3 marche per poterlo fare.
+    cands: list of (pts 5x2, marker_id). Returns (accepted, rejected) where
+    rejected = list of (pts, marker_id, “INC”).
+    max_mark_err <= 0 disables the check; at least 3 markers are required for this to work.
     """
     if max_mark_err is None or max_mark_err <= 0 or len(cands) < 3:
         return cands, []
@@ -273,18 +245,18 @@ def filter_inconsistent_marks(cands, markers, ransac_thr=5.0, max_mark_err=8.0):
 def detect_markers_frame(
         frame_gray,
         markers,
-        use_adaptive=True,  # FIX: soglia adattiva di default (localizza meglio i bordi di Otsu globale)
+        use_adaptive=True,  # default adaptive threshold (better at detecting edges than the global Otsu threshold)
         block_size=31,
         C=7,
         min_area=200,
         max_area=20000,
         eps_factor=0.025,
-        win_size=(5, 5),  # FIX: era (3, 3)
+        win_size=(5, 5),
         min_contrast=60,
         patch_r=4,
-        max_mark_err=8.0,  # FIX: scarta marche incoerenti con le altre (0 = controllo disattivato)
+        max_mark_err=8.0,  # Discard brands that are inconsistent with the others (0 = check disabled)
 ):
-    """Esegue la pipeline completa di rilevamento, decodifica e validazione su 1 frame."""
+    """It performs the complete pipeline of detection, decoding, and validation on a single frame."""
     if use_adaptive:
         bs = int(block_size)
         if bs < 3:
@@ -300,15 +272,11 @@ def detect_markers_frame(
             C,
         )
     else:
-        _, mask = cv2.threshold(
-            frame_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-        )
+        _, mask = cv2.threshold(frame_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    # RETR_CCOMP + "nessun genitore" (hierarchy[0][i][3] == -1): i marker sono "isole" dentro il buco
-    # della grande regione scura, RETR_EXTERNAL non li restituirebbe. I fori (i puntini) si saltano.
-    contours, hierarchy = cv2.findContours(
-        mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
-    )
+    # RETR_CCOMP + “no parent” (hierarchy[0][i][3] == -1): the markers are “islands” inside the hole
+    # In the large dark region, RETR_EXTERNAL would not return them. The holes (dots) are skipped.
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
 
     approved_area = []
     candidates = []
@@ -334,7 +302,7 @@ def detect_markers_frame(
         min_contrast=min_contrast,
     )
 
-    # --- Punto 8: reset e validazione range [0..23] + esclusione di tutti i duplicati ---
+
     obj_pts = []
     img_pts = []
     seen_ids = set()
@@ -343,7 +311,7 @@ def detect_markers_frame(
     ids = [r[0] for r in decoded]
     duplicate_ids = {mid for mid in ids if ids.count(mid) > 1}
 
-    valid_ids = []  # (pts, marker_id) con ID valido e non duplicato
+    valid_ids = []  # (pts, marker_id) with a valid, non-duplicate ID
     for pts, (marker_id, _, _, _) in zip(refined_markers, decoded):
         if not (0 <= marker_id <= 23):
             rejected_decoded.append((pts, marker_id, "OOR"))
@@ -353,7 +321,7 @@ def detect_markers_frame(
             continue
         valid_ids.append((pts, marker_id))
 
-    # FIX: controllo di coerenza geometrica (vedi filter_inconsistent_marks)
+    # Geometric consistency check (see filter_inconsistent_marks)
     accepted_markers, rejected_inc = filter_inconsistent_marks(
         valid_ids, markers, max_mark_err=max_mark_err
     )
@@ -382,17 +350,17 @@ def detect_markers_frame(
 
 
 def draw_debug_frame(frame_undist, det, frame_idx, tot_frames):
-    """Disegna su una copia del frame marker accettati, vertici A-E-D-C-B, ID e scarti."""
+    """Draw on a copy of the accepted frame markers, vertices A-E-D-C-B, IDs, and rejects."""
     debug_img = frame_undist.copy()
 
-    # Giallo sottile: contorni che hanno passato il filtro area
+    # Thin yellow: outlines that have passed the area filter
     cv2.drawContours(debug_img, det["approved_area"], -1, (0, 255, 255), 1)
 
-    # Rosso: candidati a 5 vertici scartati geometricamente
+    # Red: Candidates for 5 leadership positions, geometrically eliminated
     for rej in det["rejected_geo"]:
         cv2.polylines(debug_img, [rej], True, (0, 0, 255), 2)
 
-    # Arancione: decodificati ma scartati per ID fuori range o duplicato
+    # Orange: Decoded but rejected due to an ID outside the range or a duplicate
     for pts, marker_id, reason in det["rejected_decoded"]:
         cv2.polylines(debug_img, [pts.astype(np.int32)], True, (0, 140, 255), 2)
         center = np.round(pts.mean(axis=0)).astype(np.int32)
@@ -401,7 +369,7 @@ def draw_debug_frame(frame_undist, det, frame_idx, tot_frames):
         cv2.putText(debug_img, tag, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(debug_img, tag, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 140, 255), 1)
 
-    # Verde: marker accettati e raccolti in obj_pts / img_pts
+    # Verde: markers accepted and collected in obj_pts / img_pts
     for pts, marker_id in det["accepted_markers"]:
         cv2.polylines(debug_img, [pts.astype(np.int32)], True, (0, 255, 0), 2)
         for k, label in enumerate(VERTEX_LABELS):
@@ -430,18 +398,18 @@ def draw_debug_frame(frame_undist, det, frame_idx, tot_frames):
 
 
 def debug_markers_3d(markers):
-    """Controllo visivo top-view (piano XY) di raggiera, verso orario e puntini D1..D5."""
-    print("Totale marker:", len(markers))
+    """Top-view (XY plane) visual inspection of the spoke pattern, clockwise direction, and dots D1–D5."""
+    print("Total markers:", len(markers))
     print("Shape vert/dots marker 0:", markers[0]["vert"].shape, markers[0]["dots"].shape)
     for i in [0, 1, 12, 23]:
         v = markers[i]["vert"]
         lengths = [np.linalg.norm(v[(k + 1) % 5] - v[k]) for k in range(5)]
-        print(f"ID {i:02d} -> lati [A-E, E-D, D-C, C-B, B-A]:", np.round(lengths, 2))
+        print(f"ID {i:02d} -> sides [A-E, E-D, D-C, C-B, B-A]:", np.round(lengths, 2))
 
     canvas = np.full((800, 800, 3), 255, dtype=np.uint8)
     center, scale = np.array([400, 400]), 3.3
 
-    # Assi X (rosso) e Y (verde)
+    # X-axis (red) and Y-axis (green)
     cv2.arrowedLine(canvas, (400, 400), (580, 400), (0, 0, 255), 2, tipLength=0.05)
     cv2.arrowedLine(canvas, (400, 400), (400, 220), (0, 180, 0), 2, tipLength=0.05)
     cv2.putText(canvas, "X", (586, 405), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
@@ -477,7 +445,7 @@ def marker(args):
 
     video = cv2.VideoCapture(args.video)
     if not video.isOpened():
-        raise RuntimeError(f"Impossibile aprire il video: {args.video}")
+        raise RuntimeError(f"Unable to open the video: {args.video}")
 
     height = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
     width = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -485,13 +453,11 @@ def marker(args):
 
     if calib_w is not None and calib_h is not None and (width != calib_w or height != calib_h):
         print(
-            f"[ATTENZIONE] Risoluzione video ({width}x{height}) diversa dalla calibrazione "
+            f"[ATTENTION] Video Resolution ({width}x{height}) other than calibration "
             f"({calib_w}x{calib_h})!"
         )
 
-    map1, map2 = cv2.initUndistortRectifyMap(
-        K, dist, None, K, (width, height), cv2.CV_16SC2
-    )
+    map1, map2 = cv2.initUndistortRectifyMap(K, dist, None, K, (width, height), cv2.CV_16SC2)
 
     show_debug = not args.no_debug
     step_mode = args.step
@@ -512,9 +478,9 @@ def marker(args):
             ok, frame = video.read()
             if not ok:
                 if num_frame < tot_frame:
-                    print("Lettura frame interrotta prematuramente.")
+                    print("Frame reading was interrupted prematurely.")
                 else:
-                    print("Fine video.")
+                    print("End of video.")
                 break
             num_frame += 1
 
@@ -585,7 +551,7 @@ def marker(args):
                     step_mode = not step_mode
 
             if args.max_frames is not None and num_frame >= args.max_frames:
-                print(f"Raggiunto limite di test: max_frames={args.max_frames}.")
+                print(f"Test limit reached: max_frames={args.max_frames}.")
                 break
     finally:
         video.release()
@@ -594,8 +560,8 @@ def marker(args):
 
     if accepted_counts:
         arr = np.array(accepted_counts, dtype=np.float64)
-        print("\n=== Riepilogo marker ===")
-        print(f"Frame analizzati: {num_frame}/{tot_frame}")
-        print(f"Marker accettati/frame: media={arr.mean():.2f} | min={arr.min():.0f} | max={arr.max():.0f}")
-        print(f"Frame con DUP: {frames_with_dup} | Frame con OOR: {frames_with_oor} | "
-              f"Frame con INC (marche incoerenti scartate): {frames_with_inc}")
+        print("\n=== Marker Summary ===")
+        print(f"Frames Analyzed: {num_frame}/{tot_frame}")
+        print(f"Accepted markers/frame: media={arr.mean():.2f} | min={arr.min():.0f} | max={arr.max():.0f}")
+        print(f"Frame with DUP: {frames_with_dup} | Frame with DOR: {frames_with_oor} | "
+              f"Frames with INC (discarded inconsistent marks): {frames_with_inc}")
