@@ -1,290 +1,418 @@
+"""
+silhouette.py -- maschera (silhouette) dell'oggetto in ogni frame, per lo space carving.
+
+Idea: lo sfondo e' un telo blu quasi uniforme. Per ogni pixel si misura QUANTO e' diverso dal telo,
+in unita' di "deviazione standard del telo":
+  - d_c : distanza di Mahalanobis della crominanza (a, b) dal colore medio del telo;
+  - z_L : quanto il pixel e' piu' CHIARO del telo (luminanza), in sigma. Serve per il bianco: un involucro
+          bianco o la testa bianca del tucano hanno una crominanza vicina a quella del grigio, ma una
+          luminanza molto piu' alta del telo.
+Un pixel e' oggetto se d_c supera la tolleranza della crominanza OPPURE z_L supera quella della luminanza.
+Le tolleranze NON sono scelte a mano: si ricavano dallo stesso telo (percentile 99.99 della distanza che i
+pixel di sfondo hanno dal modello, moltiplicato per un fattore di sicurezza).
+
+La maschera e' calcolata sull'immagine UNDISTORTA, la stessa in cui la matrice P = K[R|t] proietta i voxel.
+Con lo space carving gli errori hanno costi diversi: un pixel di oggetto dato per sfondo scava per sempre
+voxel veri, uno di sfondo dato per oggetto lascia solo qualche voxel in piu'. Per questo c'e' un margine.
+
+Uso:
+    python silhouette.py --video data/obj01.mp4 --frame 200            # immagini di debug di un frame
+    python silhouette.py --video data/obj01.mp4 --all                  # statistiche su tutto il video
+    python silhouette.py --videos data/obj01.mp4 data/obj03.mp4 --all  # piu' video
+"""
+import argparse
+import os
+import time
+
 import cv2
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from pose import *
 
-DEFAULT_BG_RECT = (30, 30, 250, 1050)
+from pose import load_calibration, read_frame, undistort_gray
+
+
+DEFAULT_BG_RECT = (30, 30, 250, 1050)   # (x1, y1, x2, y2): canvas only (cuts out the black border from the undistorted image)
+DEFAULT_ROI = (250, 30, 1000, 1050)     # Region where the object can be located: the voxel cube (Z >= 85 mm) extends to a maximum of x ~ 1000
 
 COLORSPACES = {
     "lab": (cv2.COLOR_BGR2LAB, ("L", "a", "b")),
     "yuv": (cv2.COLOR_BGR2YUV, ("Y", "U", "V")),
 }
 
-def convert_colorspace(bgr_img, space = "lab"):
-    """Convertion of a frame from RGB into Lab or YUV colorspace"""
+DEFAULT_PARAMS = {
+    "space": "lab",
+    "bg_rect": DEFAULT_BG_RECT,
+    "roi": DEFAULT_ROI,
+    "bg_step": 2,            # One pixel is sampled every bg_step (faster, same statistics)
+    "chroma_factor": 1.5,    # chrominance tolerance = chroma_factor * p99.99 of the screen distance
+    "lum_factor": 2.5,       # luminance tolerance  = lum_factor    * p99.99 of the fabric's z_L
+    "min_tol_chroma": 6.0,   # Floors: never below these thresholds [sigma]
+    "min_tol_lum": 3.0,
+    "open_size": 5,          # Opening: Removes isolated spots
+    "close_size": 21,        # Sealant: fills small holes and cracks
+    "min_area": 2000,        # Any connected components smaller than this [px] are discarded
+    "margin": 3,             # Final expansion [px]: safety margin against the most severe error
+}
+
+# Different parameters for videos (empty: the same for all videos for now). Example: {“obj03”: {“margin”: 4}}
+VIDEO_PARAMS = {"obj01": {}, "obj02": {}, "obj03": {}, "obj04": {}}
+
+
+def params_for(video_path):
+    """Default settings with any video-specific modifications (obj01..obj04)."""
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    params = dict(DEFAULT_PARAMS)
+    params.update(VIDEO_PARAMS.get(stem, {}))
+    return params
+
+
+# Background Template
+
+def convert_colorspace(bgr_img, space="lab"):
+    """Converts a RGB frame to Lab or YUV (8-bit)."""
     if space not in COLORSPACES:
-        raise ValueError(f"Unknown color space: {space}, use {list(COLORSPACES)}")
-    code, _ = COLORSPACES[space]
-    return cv2.cvtColor(bgr_img, code)
+        raise ValueError(f"Unknown Color Space: {space}, usa {list(COLORSPACES)}")
+    return cv2.cvtColor(bgr_img, COLORSPACES[space][0])
 
-def estimate_background_model(bgr_img, rect = DEFAULT_BG_RECT, space = "lab"):
+
+def _chroma_distance(chroma, mean_ab, inv_cov_ab):
+    """Mahalanobis distance (a, b) from the mean color: sqrt(diff^T C^-1 diff), for each pixel."""
+    diff = chroma - mean_ab
+    d2 = (diff[..., 0] ** 2 * inv_cov_ab[0, 0]
+          + 2.0 * diff[..., 0] * diff[..., 1] * inv_cov_ab[0, 1]
+          + diff[..., 1] ** 2 * inv_cov_ab[1, 1])
+    return np.sqrt(np.maximum(d2, 0.0))
+
+
+def estimate_background_model(bgr_img, params):
+    """Mean, covariance, and tolerances of the image, based on the background rectangle.
+
+    A “pruning” pass is performed (pixels beyond 5 sigma are removed and the calculation is redone) to avoid being
+    skewed by any stray pixels that have fallen within the rectangle.
+    It returns a dictionary containing the mean, covariance, and the two tolerances (chrominance and luminance).
     """
-    Mean, standard deviation, and 3x3 covariance of the background
-    by sampling the rectangle rect = (x1, y1, x2, y2) on the undistorted image
-    """
-    x1, y1, x2, y2 = rect
+    x1, y1, x2, y2 = params["bg_rect"]
     h, w = bgr_img.shape[:2]
-    if not(0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h):
-        raise ValueError(f"Rectangle {rect} out of img limits ({w}x{h})")
+    if not (0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h):
+        raise ValueError(f"Rectangle {params['bg_rect']} outside the image ({w}x{h})")
 
-    cs_img = convert_colorspace(bgr_img, space)
-    patch = cs_img[y1:y2, x1:x2]
-    pixels = patch.reshape(-1, 3).astype(np.float64) # (N, 3)
+    step = params["bg_step"]
+    patch = convert_colorspace(bgr_img[y1:y2:step, x1:x2:step], params["space"])
+    pixels = patch.reshape(-1, 3).astype(np.float64)
 
-    mean = pixels.mean(axis = 0)
-    std = pixels.std(axis = 0)
-    cov = np.cov(pixels, rowvar = False)
-    cov_chroma = cov[1:, 1:] # (2, 2): (a, b) in Lab o (U, V) in YUV
+    for _ in range(2):  # 1st pass: estimate; 2nd pass: estimate excluding outlier pixels
+        mean = pixels.mean(axis=0)
+        cov = np.cov(pixels, rowvar=False)
+        inv_ab = np.linalg.inv(cov[1:, 1:])
+        d_c = _chroma_distance(pixels[:, 1:], mean[1:], inv_ab)
+        if _ == 0:
+            pixels = pixels[d_c < 5.0 * np.sqrt(2.0)]   # For a 2D Gaussian distribution, 5*sqrt(2) sigma is very wide
 
-    black_pct = float((pixels[:, 0] < 5.0).mean() * 100.0)
+    std = pixels.std(axis=0)
+    d_c = _chroma_distance(pixels[:, 1:], mean[1:], inv_ab)
+    z_l = np.maximum((pixels[:, 0] - mean[0]) / max(std[0], 1.0), 0.0)   # only the lightest ones
 
+    p_c = float(np.percentile(d_c, 99.99))
+    p_l = float(np.percentile(z_l, 99.99))
     return {
-        "space": space,
-        "channels": COLORSPACES[space][1],
-        "rect": rect,
+        "space": params["space"],
+        "mean": mean, "std": std, "cov": cov,
+        "inv_cov_ab": inv_ab.astype(np.float32),
         "n_pixels": len(pixels),
-        "mean": mean,
-        "std": std,
-        "min": pixels.min(axis=0),
-        "max": pixels.max(axis=0),
-        "black_pct": black_pct,
-        "cov": cov,
-        "cov_chroma": cov_chroma,
-        "cond_3d": float(np.linalg.cond(cov)),
-        "cond_chroma": float(np.linalg.cond(cov_chroma)),
+        "bg_p9999_chroma": p_c, "bg_p9999_lum": p_l,
+        "tol_chroma": max(params["chroma_factor"] * p_c, params["min_tol_chroma"]),
+        "tol_lum": max(params["lum_factor"] * p_l, params["min_tol_lum"]),
     }
 
-def inspect_video_frame(video_path, frame_num, K, dist, rect, space, vmax_vis, vmax_otsu, manual_th, lum_weight, reg_eps, out_dir):
-    stem = os.path.splitext(os.path.basename(video_path))[0]
-    os.makedirs(out_dir, exist_ok=True)
 
-    frame = read_frame(video_path, frame_num)
-    undistorted, _ = undistort_gray(frame, K, dist)
+# Score Map: How many times does the pixel exceed the background tolerance?
 
-    stem = os.path.splitext(os.path.basename(video_path))[0]
-    print(f"\n=== {stem} | frame {frame_num} | shape={undistorted.shape[1]}x{undistorted.shape[0]} | rect={rect} ===")
+def foreground_score(bgr_img, model, roi):
+    """Score for each pixel in the ROI: max(d_c / tol_c, z_L / tol_L). A value greater than 1 means “not a sheet.”
 
-    model = estimate_background_model(undistorted, rect=rect, space=space)
-    print_bg_model(model)
-    cv2.imwrite(
-        os.path.join(out_dir, f"01_bg_rect_{stem}_f{frame_num}.png"),
-        draw_bg_rect(undistorted, rect, label=f"{stem} f{frame_num} bg_rect"),
-    )
-
-    modes = [
-        ("chroma2d", "2D Chrominance Only",
-         mahalanobis_distance_map(undistorted, model, use_luminance=False, reg_eps=reg_eps)),
-        ("mahal3d", "Mahalanobis 3D (L+a+b)",
-         mahalanobis_distance_map(undistorted, model, use_luminance=True, reg_eps=reg_eps)),
-        ("comb_bright", f"Croma + L chiari (w={lum_weight})",
-         combined_distance_map(undistorted, model, lum_weight=lum_weight, bright_only=True, reg_eps=reg_eps)),
-    ]
-
-    x1, y1, x2, y2 = rect
-    for tag, desc, dmap in modes:
-        bg_d = dmap[y1:y2, x1:x2]
-        th_val, mask = threshold_distance_map(dmap, threshold=manual_th, vmax_otsu=vmax_otsu)
-        fg_pct = float((mask > 0).mean() * 100.0)
-        th_kind = "manual" if manual_th is not None else "Otsu"
-
-        print(
-            f"  [{tag:11s}] background p99.9={np.percentile(bg_d, 99.9):5.2f} (max={bg_d.max():5.2f}) | "
-            f"frame p50={np.percentile(dmap, 50):5.2f}, p80={np.percentile(dmap, 80):5.2f}, p90={np.percentile(dmap, 90):5.2f} | "
-            f"{th_kind}={th_val:5.2f} -> attivi={fg_pct:5.2f}%"
-        )
-
-        # Heatmap + histogram + overlay on the original frame
-        cv2.imwrite(
-            os.path.join(out_dir, f"04_dist_{tag}_{stem}_{space}_f{frame_num}.png"),
-            colorize_distance_map(dmap, vmax=vmax_vis, title=f"{stem} {desc} (0..{vmax_vis:.0f} sigma)"),
-        )
-        save_distance_histogram(
-            dmap, rect, th_val,
-            os.path.join(out_dir, f"04_hist_{tag}_{stem}_{space}_f{frame_num}.png"),
-            title=f"{stem} f{frame_num} — {desc} ({space.upper()})",
-            vmax=vmax_otsu,
-        )
-        cv2.imwrite(
-            os.path.join(out_dir, f"04_overlay_{tag}_{stem}_{space}_f{frame_num}.png"),
-            make_mask_overlay(undistorted, mask, label=f"{stem} {tag} | th={th_val:.1f} | fg={fg_pct:.1f}%"),
-        )
-
-
-
-def mahalanobis_distance_map(bgr_img, model, use_luminance = False, reg_eps=0.0):
+    Returns (score, d_c, z_L) calculated ONLY within the ROI (an array with the shape of the ROI).
     """
-    Calculate the 2D (H, W) Mahalanobis distance map from the background model.
-    - use_luminance=False -> uses only the 2 color channels (a, b) or (U, V)
-    - use_luminance=True  -> uses all 3 channels (L, a, b) or (Y, U, V)
+    x1, y1, x2, y2 = roi
+    crop = convert_colorspace(bgr_img[y1:y2, x1:x2], model["space"]).astype(np.float32)
+    mean = model["mean"].astype(np.float32)
+    d_c = _chroma_distance(crop[:, :, 1:], mean[1:], model["inv_cov_ab"])
+    z_l = np.maximum((crop[:, :, 0] - mean[0]) / max(float(model["std"][0]), 1.0), 0.0)
+    score = np.maximum(d_c / model["tol_chroma"], z_l / model["tol_lum"])
+    return score, d_c, z_l
+
+
+# Cleaning the Mask
+
+def clean_mask(binary, params):
+    """From a rough mask (0/255) to a clean silhouette.
+
+    1. opening       : removes isolated specks (background noise)
+    2. closing       : closes small holes and cracks inside the object
+    3. components     : keeps only those with an area >= min_area (the object and the cup, not the specks)
+    4. fill    : fills internal holes (eyes, black lines, dark areas)
+    5. margin        : expands by `margin` px for safety
     """
-    cs_img = convert_colorspace(bgr_img, model["space"]).astype(np.float64)
-    if use_luminance:
-        data = cs_img
-        mean = model["mean"]
-        cov = model["cov"]
-    else:
-        data = cs_img[:, :, 1:3]
-        mean = model["mean"][1:3]
-        cov = model["cov_chroma"]
+    ko = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (params["open_size"],) * 2)
+    kc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (params["close_size"],) * 2)
+    m = cv2.morphologyEx(binary, cv2.MORPH_OPEN, ko)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kc)
 
-    h, w, c = data.shape
-    diff = (data - mean).reshape(-1, c)
-    inv_cov = np.linalg.inv(cov)  # (c, c)
-    d2 = np.sum((diff @ inv_cov) * diff, axis=1)
-    return np.sqrt(np.maximum(d2, 0.0)).reshape(h, w)
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    keep = np.zeros_like(m)
+    for i in range(1, n_labels):
+        if stats[i, cv2.CC_STAT_AREA] >= params["min_area"]:
+            keep[labels == i] = 255
 
-def colorize_distance_map(dist_map, vmax=20.0, title=None, colormap=cv2.COLORMAP_TURBO):
-    """Converts the float map into a false-color image clipped to [0, vmax]."""
-    norm = np.clip(dist_map / vmax, 0.0, 1.0)
-    u8 = np.round(norm * 255.0).astype(np.uint8)
-    colored = cv2.applyColorMap(u8, colormap)
-    cv2.putText(
-        colored, f"Mahalanobis (clip 0..{vmax:.0f} sigma)", (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4, cv2.LINE_AA
-    )
-    cv2.putText(
-        colored, f"Mahalanobis (clip 0..{vmax:.0f} sigma)", (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA
-    )
-    return colored
+    contours, _ = cv2.findContours(keep, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(keep)
+    cv2.drawContours(filled, contours, -1, 255, thickness=-1)
 
-def combined_distance_map(bgr_img, model, lum_weight=0.5, bright_only=False, reg_eps=0.0):
-    """Combines the chromatic Mahalanobis distance
-    with the weighted contribution of luminance (L or Y):
-        D = sqrt(D_chroma^2 + lum_weight * z_L^2)
-    If `bright_only=True`, it counts only pixels brighter than the background (`z_L > 0`):
-    this helps recover white/shiny surfaces by ignoring dark shadows on the canvas."""
-    d_chroma = mahalanobis_distance_map(bgr_img, model, use_luminance = False, reg_eps = reg_eps)
-    cs_img = convert_colorspace(bgr_img, model["space"]).astype(np.float64)
+    if params["margin"] > 0:
+        km = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * params["margin"] + 1,) * 2)
+        filled = cv2.dilate(filled, km)
+    return filled
 
-    lum = cs_img[:, :, 0]
-    mu_l = model["mean"][0]
-    sigma_l = max(float(model["std"][0]), 1.0)
-    z_l = (lum - mu_l) / sigma_l
-    if bright_only:
-        z_l = np.maximum(z_l, 0.0)
 
-    return np.sqrt(d_chroma ** 2 + lum_weight * (z_l ** 2))
+def compute_silhouette(bgr_img, params, model=None):
+    """Silhouette of an undistorted frame (RGB). Returns a dictionary:
 
-def threshold_distance_map(dist_map, threshold=None, vmax_otsu=35.0):
+      mask  : (H, W) uint8 0/255, entire frame (outside the ROI it is 0)
+      raw   : raw mask (thresholded score) inside the ROI
+      score : score inside the ROI, d_c, z_L : intermediate maps (for debugging)
+      model : background model used (if not provided, it is estimated from this frame)
     """
-    Threshold the distance map:
-    - if threshold is None -> use Otsu on the map clipped to [0, vmax_otsu]
-    - otherwise -> directly apply dist_map > threshold
-    Returns (threshold_used, uint8_0_255_mask).
-    """
-    if threshold is None:
-        u8 = np.round(np.clip(dist_map, 0.0, vmax_otsu) / vmax_otsu * 255.0).astype(np.uint8)
-        th_u8, mask = cv2.threshold(u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        return float(th_u8) / 255.0 * vmax_otsu, mask
+    if model is None:
+        model = estimate_background_model(bgr_img, params)
+    x1, y1, x2, y2 = params["roi"]
+    score, d_c, z_l = foreground_score(bgr_img, model, params["roi"])
+    raw = (score > 1.0).astype(np.uint8) * 255
+    cleaned = clean_mask(raw, params)
 
-    mask = (dist_map > threshold).astype(np.uint8) * 255
-    return float(threshold), mask
+    mask = np.zeros(bgr_img.shape[:2], np.uint8)
+    mask[y1:y2, x1:x2] = cleaned
+    return {"mask": mask, "raw": raw, "score": score, "d_c": d_c, "z_l": z_l, "model": model}
+
+
+
+# Debug: images and prints
+
+def print_bg_model(model):
+    """Print the statistics for the background model."""
+    chans = COLORSPACES[model["space"]][1]
+    print(f"  [{model['space'].upper()}] pixels sampled = {model['n_pixels']}")
+    print(f"    media {dict(zip(chans, np.round(model['mean'], 2)))} | std {dict(zip(chans, np.round(model['std'], 2)))}")
+    print(f"    p99.99 label: chrominance {model['bg_p9999_chroma']:.2f} sigma, luminance (light) {model['bg_p9999_lum']:.2f} sigma")
+    print(f"    Tolerances used: chrominance {model['tol_chroma']:.2f} sigma | luminance {model['tol_lum']:.2f} sigma")
+
+
+def draw_bg_rect(bgr_img, params, label=None):
+    """Copy of the frame showing the sampling rectangle (green) and the ROI (light blue)."""
+    vis = bgr_img.copy()
+    x1, y1, x2, y2 = params["bg_rect"]
+    cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 255, 0), 3)
+    rx1, ry1, rx2, ry2 = params["roi"]
+    cv2.rectangle(vis, (rx1, ry1), (rx2, ry2), (255, 200, 0), 3)
+    if label:
+        cv2.putText(vis, label, (x1, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(vis, label, (x1, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    return vis
+
 
 def make_mask_overlay(bgr_img, mask, label=None, alpha=0.40):
-    """It superimposes the transparent green mask with a red outline onto the actual frame."""
+    """A transparent green mask with a red border along the top of the frame."""
     vis = bgr_img.copy()
     fg = mask > 0
     green = np.zeros_like(vis)
     green[:, :, 1] = 255
     vis[fg] = cv2.addWeighted(vis[fg], 1.0 - alpha, green[fg], alpha, 0)
-
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(vis, contours, -1, (0, 0, 255), 2)
-
     if label:
         cv2.putText(vis, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 0, 0), 4, cv2.LINE_AA)
         cv2.putText(vis, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (255, 255, 255), 2, cv2.LINE_AA)
     return vis
 
-# Debug
-def print_bg_model(model):
-    """Print the background model statistics in a legible format."""
-    c0, c1, c2 = model["channels"]
-    print(f"\n  [{model['space'].upper()}] pixel campionati = {model['n_pixels']} | "
-          f"pixel scuri (ch0 < 5) = {model['black_pct']:.3f}%")
-    print(f"    canali:   ({c0}, {c1}, {c2})")
-    print(f"    media:    [{model['mean'][0]:6.2f}, {model['mean'][1]:6.2f}, {model['mean'][2]:6.2f}]")
-    print(f"    std:      [{model['std'][0]:6.2f}, {model['std'][1]:6.2f}, {model['std'][2]:6.2f}]")
-    print(f"    min:      [{model['min'][0]:6.1f}, {model['min'][1]:6.1f}, {model['min'][2]:6.1f}]")
-    print(f"    max:      [{model['max'][0]:6.1f}, {model['max'][1]:6.1f}, {model['max'][2]:6.1f}]")
-    print(f"    cond(cov 3x3) = {model['cond_3d']:.1f} | cond(cov 2x2 croma) = {model['cond_chroma']:.1f}")
-    print("    covarianza 3x3:")
-    for row in model["cov"]:
-        print(f"      [{row[0]:7.3f}, {row[1]:7.3f}, {row[2]:7.3f}]")
+
+def colorize_score(score, vmax=3.0):
+    """False-color score: 0 = same as the background, 1 = threshold (border between blue and green), vmax = high object density."""
+    u8 = np.round(np.clip(score / vmax, 0.0, 1.0) * 255.0).astype(np.uint8)
+    colored = cv2.applyColorMap(u8, cv2.COLORMAP_TURBO)
+    x = int(round(255.0 / vmax))   # linea di contorno a score = 1
+    cv2.putText(colored, f"score (threshold = 1, clip a {vmax:.0f})", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+    return colored
 
 
-def draw_bg_rect(bgr_img, rect, label=None):
-    """Returns a copy of the frame with the sampling rectangle highlighted."""
-    x1, y1, x2, y2 = rect
-    vis = bgr_img.copy()
-    cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 255, 0), 3)
-    if label:
-        cv2.putText(
-            vis, label, (x1, max(25, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 4, cv2.LINE_AA
-        )
-        cv2.putText(
-            vis, label, (x1, max(25, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2, cv2.LINE_AA
-        )
-    return vis
+def save_score_histogram(score_roi, score_bg, out_path, vmax=3.0, bins=90):
+    """Histogram (log scale) of the score: image (green) vs. ROI (blue). OpenCV/NumPy only, no matplotlib."""
+    h_roi, edges = np.histogram(np.clip(score_roi, 0, vmax), bins=bins, range=(0, vmax))
+    h_bg, _ = np.histogram(np.clip(score_bg, 0, vmax), bins=bins, range=(0, vmax))
+    W, H, m = 1000, 420, 40
+    canvas = np.full((H, W, 3), 255, np.uint8)
+    top = np.log10(max(h_roi.max(), h_bg.max(), 10))
+    bw = (W - 2 * m) / bins
+    for i in range(bins):
+        for counts, col in ((h_roi, (200, 120, 40)), (h_bg, (60, 160, 60))):
+            hh = int((H - 2 * m) * np.log10(counts[i] + 1.0) / top)
+            if hh > 0:
+                x0 = int(m + i * bw)
+                cv2.rectangle(canvas, (x0, H - m - hh), (int(x0 + bw) - 1, H - m), col, -1 if col == (200, 120, 40) else 1)
+    x_thr = int(m + (W - 2 * m) / vmax)   # score = 1
+    cv2.line(canvas, (x_thr, m // 2), (x_thr, H - m), (0, 0, 255), 2)
+    cv2.putText(canvas, "soglia (score = 1)", (x_thr + 6, m), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 1, cv2.LINE_AA)
+    cv2.putText(canvas, "blu = ROI | verde = telo (rettangolo di sfondo) | conteggi in scala log", (m, H - 10),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1, cv2.LINE_AA)
+    cv2.imwrite(out_path, canvas)
 
-def save_distance_histogram(dist_map, rect, otsu_th, out_path, title, vmax=35.0):
-    """Save the histogram (linear + log) of the distances, including the background and Otsu thresholds."""
-    x1, y1, x2, y2 = rect
-    bg_vals = dist_map[y1:y2, x1:x2].ravel()
-    all_vals = dist_map.ravel()
-    bg_p999 = float(np.percentile(bg_vals, 99.9))
 
-    bins = np.linspace(0.0, vmax, 140)
-    fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+def inspect_frame(video_path, frame_number, K, dist, params, out_dir):
+    """Debug images for a single frame."""
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    os.makedirs(out_dir, exist_ok=True)
+    frame = read_frame(video_path, frame_number)
+    undistorted, _ = undistort_gray(frame, K, dist)
 
-    for ax, use_log in zip(axes, (False, True)):
-        ax.hist(np.clip(all_vals, 0, vmax), bins=bins, color="steelblue", alpha=0.75, label="Intero frame")
-        ax.hist(np.clip(bg_vals, 0, vmax), bins=bins, color="seagreen", alpha=0.65, label="Rettangolo sfondo")
-        ax.axvline(bg_p999, color="darkgreen", linestyle="--", linewidth=1.8, label=f"Sfondo p99.9 = {bg_p999:.2f}")
-        ax.axvline(otsu_th, color="crimson", linestyle="-", linewidth=1.8, label=f"Otsu = {otsu_th:.2f}")
-        if use_log:
-            ax.set_yscale("log")
-            ax.set_ylabel("Conteggio pixel (log)")
-        else:
-            ax.set_ylabel("Conteggio pixel")
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc="upper right")
+    print(f"\n=== {stem} | frame {frame_number} ===")
+    res = compute_silhouette(undistorted, params)
+    print_bg_model(res["model"])
+    mask = res["mask"]
+    x1, y1, x2, y2 = params["roi"]
+    area = int((mask > 0).sum())
+    print(f"  silhouette: area {area} px | raw {int((res['raw'] > 0).sum())} px Before cleaning")
 
-    axes[0].set_title(title)
-    axes[1].set_xlabel(f"Distanza di Mahalanobis [sigma] (valori > {vmax:.0f} accumulati nell'ultimo bin)")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=140)
-    plt.close(fig)
+    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_01_rects.png"),
+                draw_bg_rect(undistorted, params, f"{stem} f{frame_number}: green = background, light blue = ROI"))
+    score_full = np.zeros(mask.shape, np.float32)
+    score_full[y1:y2, x1:x2] = res["score"]
+    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_02_score.png"), colorize_score(score_full))
+    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_03_mask.png"),
+                make_mask_overlay(undistorted, mask, f"{stem} f{frame_number} | area={area}"))
+    bx1, by1, bx2, by2 = params["bg_rect"]
+    score_bg = foreground_score(undistorted, res["model"], (bx1, by1, bx2, by2))[0]
+    save_score_histogram(res["score"], score_bg, os.path.join(out_dir, f"{stem}_f{frame_number}_04_hist.png"))
+
+
+
+# The entire video
+
+def process_video(video_path, K, dist, params, max_frames=None, save_video=None, progress_every=100):
+    """It calculates the silhouette of each frame and collects statistics on them (the masks are not saved:
+    842 1920x1080 masks would take up about 1.7 GB; the carving process will retrieve them frame by frame)."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Unable to open the video: {video_path}")
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    tot = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    map1, map2 = cv2.initUndistortRectifyMap(K, dist, None, K, (width, height), cv2.CV_16SC2)
+
+    writer = None
+    if save_video:
+        os.makedirs(os.path.dirname(save_video) or ".", exist_ok=True)
+        writer = cv2.VideoWriter(save_video, cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (width // 2, height // 2))
+
+    rows = []
+    prev = None
+    x1, y1, x2, y2 = params["roi"]
+    num = 0
+    t0 = time.time()
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        num += 1
+        und = cv2.remap(frame, map1, map2, cv2.INTER_LINEAR)
+        res = compute_silhouette(und, params)
+        mask = res["mask"]
+        roi_mask = mask[y1:y2, x1:x2] > 0          # Outside the ROI, the mask is always 0: you only work on the cutout
+        area = int(np.count_nonzero(roi_mask))
+
+        iou = np.nan
+        if prev is not None:
+            union = int(np.count_nonzero(roi_mask | prev))
+            iou = np.count_nonzero(roi_mask & prev) / union if union else np.nan
+        prev = roi_mask
+
+        n_comp = cv2.connectedComponents(roi_mask.astype(np.uint8), connectivity=8)[0] - 1
+        touches = bool(roi_mask[0].any() or roi_mask[-1].any() or roi_mask[:, 0].any())  # sopra, sotto, sinistra
+        rows.append((num, area, iou, n_comp, touches, res["model"]["tol_chroma"], res["model"]["tol_lum"]))
+
+        if writer is not None:
+            vis = make_mask_overlay(und, mask, f"f{num} area={area}")
+            writer.write(cv2.resize(vis, (width // 2, height // 2)))
+        if progress_every and num % progress_every == 0:
+            print(f"  frame {num}/{tot}")
+        if max_frames is not None and num >= max_frames:
+            break
+
+    cap.release()
+    if writer is not None:
+        writer.release()
+    elapsed = time.time() - t0
+    dtype = [("frame", int), ("area", int), ("iou", float), ("n_comp", int), ("touches", bool),
+             ("tol_c", float), ("tol_l", float)]
+    return np.array(rows, dtype=dtype), elapsed
+
+
+def summarize(stats, elapsed, name):
+    """Summary: Area over time, similarity between consecutive frames (IoU), and suspicious frames."""
+    n = len(stats)
+    area = stats["area"].astype(float)
+    med = np.median(area)
+    print(f"\n=== {name}: {n} frame in {elapsed:.1f} s ({1000 * elapsed / n:.0f} ms/frame) ===")
+    print(f"silhouette area [px]: median {med:.0f} | min {area.min():.0f} | max {area.max():.0f}")
+    iou = stats["iou"][1:]
+    print(f"IoU between consecutive frames: average {np.nanmean(iou):.3f} | minimum {np.nanmin(iou):.3f} "
+          f"(It must remain high: the object rotates by ~1 degree per frame)")
+    print(f"Tolerances used: chrominance {stats['tol_c'].mean():.1f} +- {stats['tol_c'].std():.1f} sigma | "
+          f"luminance {stats['tol_l'].mean():.1f} +- {stats['tol_l'].std():.1f} sigma")
+
+    # Suspicious frames: empty mask, sudden change compared to the previous frame (low IoU), mask that
+    # touches the edge of the ROI. Area is NOT a criterion: the silhouette can legitimately vary greatly
+    # (a flat package viewed from the side has a small area).
+    sus = []
+    for i in range(n):
+        reasons = []
+        if stats["area"][i] == 0:
+            reasons.append("vuota")
+        if i > 0 and stats["iou"][i] < 0.9:
+            reasons.append(f"IoU={stats['iou'][i]:.2f}")
+        if stats["touches"][i]:
+            reasons.append("touch the edge of the ROI")
+        if reasons:
+            sus.append((int(stats["frame"][i]), ",".join(reasons)))
+    print(f"suspicious frame: {len(sus)}/{n}" + (f" | first 12: {sus[:12]}" if sus else ""))
+    return sus
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Silhouette Passi 1-4: confronto croma 2D vs luminanza")
-    parser.add_argument("--videos", nargs="+", default=["data/obj01.mp4", "data/obj03.mp4"])
+    parser = argparse.ArgumentParser(description="Object silhouette: cloth as background, chrominance or luminance")
+    parser.add_argument("--videos", "--video", nargs="+", default=["data/obj01.mp4"], dest="videos")
     parser.add_argument("--calib", default="results/calibration.npz")
-    parser.add_argument("--frame", type=int, default=200)
-    parser.add_argument("--space", default="lab", choices=["lab", "yuv"])
-    parser.add_argument("--rect", nargs=4, type=int, default=list(DEFAULT_BG_RECT), metavar=("X1", "Y1", "X2", "Y2"))
-    parser.add_argument("--vmax-vis", type=float, default=20.0)
-    parser.add_argument("--vmax-otsu", type=float, default=35.0)
-    parser.add_argument("--th", type=float, default=None, help="soglia manuale in sigma (default: Otsu)")
-    parser.add_argument("--lum-weight", type=float, default=0.5, help="peso della luminanza in comb_bright")
-    parser.add_argument("--reg-eps", type=float, default=0.0, help="regolarizzazione diagonale covarianza (es. 1.0)")
+    parser.add_argument("--frame", type=int, default=200, help="frame to be inspected (1 = the first one)")
+    parser.add_argument("--all", action="store_true", help="analyzes all video frames")
+    parser.add_argument("--max-frames", type=int, default=None)
+    parser.add_argument("--save-video", action="store_true", help="Save a video with the masks superimposed")
+    parser.add_argument("--space", default=None, choices=["lab", "yuv"])
+    parser.add_argument("--chroma-factor", type=float, default=None)
+    parser.add_argument("--lum-factor", type=float, default=None)
+    parser.add_argument("--margin", type=int, default=None)
     parser.add_argument("--out-dir", default="results/silhouette_debug")
     args = parser.parse_args()
 
     K, dist = load_calibration(args.calib)
-    rect = tuple(args.rect)
-
     for video_path in args.videos:
-        inspect_video_frame(
-            video_path, args.frame, K, dist, rect,
-            space=args.space, vmax_vis=args.vmax_vis, vmax_otsu=args.vmax_otsu,
-            manual_th=args.th, lum_weight=args.lum_weight, reg_eps=args.reg_eps, out_dir=args.out_dir,
-        )
+        params = params_for(video_path)
+        for key, value in (("space", args.space), ("chroma_factor", args.chroma_factor),
+                           ("lum_factor", args.lum_factor), ("margin", args.margin)):
+            if value is not None:
+                params[key] = value
+        stem = os.path.splitext(os.path.basename(video_path))[0]
+        if args.all:
+            out_video = os.path.join(args.out_dir, f"{stem}_silhouette.mp4") if args.save_video else None
+            stats, elapsed = process_video(video_path, K, dist, params, args.max_frames, out_video)
+            summarize(stats, elapsed, stem)
+        else:
+            inspect_frame(video_path, args.frame, K, dist, params, args.out_dir)
 
 
 if __name__ == "__main__":
