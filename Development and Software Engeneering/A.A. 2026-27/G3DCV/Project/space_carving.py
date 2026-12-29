@@ -13,12 +13,19 @@ Passo 1: costruzione della griglia regolare di voxel (centri in mm, float32).
 Passo 2: proiezione dei voxel su un frame con P = K[R|t] e verifica visiva (gabbia 3D).
 Passo 3: test dei voxel proiettati sulla maschera di silhouette (con politica configurabile
          sui voxel fuori dall'inquadratura: "carve" oppure "keep").
+Passo 4: ciclo completo su tutti i frame validi del video (streaming, voxel attivi ridotti
+         a ogni frame, supporto voti --max-misses, salvataggio .npz pronto per il Passo 5).
 
 Uso:
-    python space_carving.py                         # obj01, frame 200, outside=carve
-    python space_carving.py --frame 1               # confronto col riferimento frame 1 (690.715)
-    python space_carving.py --outside keep          # mantiene i voxel fuori dai bordi del frame
-    python space_carving.py --z-min 85              # prova ad abbassare la base della griglia
+    # Verifica singolo frame (Passi 1-3)
+    python space_carving.py --frame 200
+
+    # Carving completo su obj01 (Passo 4)
+    python space_carving.py --all --frame-step 10      # prova rapida (~1/10 dei frame)
+    python space_carving.py --all                      # tutti i frame validi
+
+    # Esecuzione automatica su tutti i video (con results/poses_obj0X.npz)
+    python space_carving.py --videos data/obj01.mp4 data/obj02.mp4 data/obj03.mp4 data/obj04.mp4 --all
 """
 
 DEFAULT_PARAMS = {
@@ -26,7 +33,7 @@ DEFAULT_PARAMS = {
     "y_range": (-78.0, 78.0),   # mm
     "z_range": (88.0, 172.0),   # mm (sopra il bicchiere: ~82-85 mm)
     "step": 1.0,                # mm (lato del voxel cubico)
-"outside_policy": "carve",  # "carve" (rimuovi) oppure "keep" (mantieni)
+    "outside_policy": "carve",  # "carve" (rimuovi) oppure "keep" (mantieni)
 }
 
 # Eventuali override specifici per singolo video (vuoti = griglia comune)
@@ -44,6 +51,24 @@ def params_for(video_path):
     params = dict(DEFAULT_PARAMS)
     params.update(VIDEO_PARAMS.get(stem, {}))
     return params
+
+def resolve_poses_path(video_path, explicit_poses_path, multi_video=False):
+    """Trova il file delle pose del video:
+    1) cerca `results/poses_<stem>.npz` (convenzione automatica per piu' video);
+    2) altrimenti usa `explicit_poses_path` (es. `results/poses.npz` per il singolo video).
+    """
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    poses_dir = os.path.dirname(explicit_poses_path) or "results"
+    per_video = os.path.join(poses_dir, f"poses_{stem}.npz")
+    if os.path.exists(per_video):
+        return per_video
+    if not multi_video and os.path.exists(explicit_poses_path):
+        return explicit_poses_path
+    raise FileNotFoundError(
+        f"File pose non trovato per '{stem}'. Cercato: '{per_video}'"
+        + ("" if multi_video else f" e '{explicit_poses_path}'")
+        + f". Generarlo con: python pose.py --video {video_path} --all --out {per_video}"
+    )
 
 def axis_coords(bounds, step):
     """Sequenza 1D di coordinate equidistanti [lo, hi] con passo `step` (float32)."""
@@ -105,6 +130,23 @@ def get_frame_pose(poses, frame_number, method = "pnp"):
     else:
         raise ValueError(f"Method {method} non presente nel file delle pose. Usa 'pnp' or 'h'")
     return R, t, bool(poses["valid"][idx]), err
+
+def build_valid_projection_table(poses, K, method="pnp"):
+    """Costruisce un dizionario {frame_number: P} per i soli frame validi."""
+    if method == "pnp":
+        R_all, t_all = poses["R_pnp"], poses["t_pnp"]
+    elif method == "h":
+        R_all, t_all = poses["R_h"], poses["t_h"]
+    else:
+        raise ValueError(f"Metodo di posa sconosciuto: {method} (usa 'pnp' o 'h')")
+
+    table = {}
+    for idx in range(len(poses["frame"])):
+        if not poses["valid"][idx]:
+            continue
+        fnum = int(poses["frame"][idx])
+        table[fnum] = projection_matrix(K, R_all[idx], t_all[idx])
+    return table
 
 def project_voxels(voxels, P):
     """Proietta i voxel (M, 3) float32 sull'immagine undistorta tramite P = K[R|t] (3x4).
@@ -225,21 +267,13 @@ def draw_carve_overlay(undistorted, mask, u, v, keep_in_img, P, params, label):
     cv2.putText(vis, legend, (20, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
     return vis
 
-def inspect_single_frame(video_path, poses_path, calib_path, frame_number, method, step_override, z_min_override, outside_override, out_dir):
+def inspect_single_frame(video_path, poses_path, calib_path, frame_number, method, params, out_dir):
     """Esegue e verifica Passo 1 + Passo 2 + Passo 3 su un singolo frame."""
     stem = os.path.splitext(os.path.basename(video_path))[0]
     params = params_for(video_path)
-    if step_override is not None:
-        params["step"] = step_override
-    if z_min_override is not None:
-        params["z_range"] = (z_min_override, params["z_range"][1])
-    if outside_override is not None:
-        params["outside_policy"] = outside_override
 
     # Passo 1: griglia
-    voxels, grid_shape = make_voxel_grid(
-        params["x_range"], params["y_range"], params["z_range"], params["step"]
-    )
+    voxels, grid_shape = make_voxel_grid(params["x_range"], params["y_range"], params["z_range"], params["step"])
     print_grid_info(voxels, grid_shape, params["step"], label=stem)
 
     # Caricamento calibrazione, posa, frame undistorto e silhouette
@@ -257,18 +291,13 @@ def inspect_single_frame(video_path, poses_path, calib_path, frame_number, metho
     mask = sil_res["mask"]
 
     # Passi 2 + 3: proiezione e test sulla maschera
-    t0 = time.perf_counter()
-    keep, u, v, in_img, st = test_voxels_on_mask(
-        voxels, P, mask, outside_policy=params["outside_policy"]
-    )
-    dt_ms = (time.perf_counter() - t0) * 1000.0
+    keep, u, v, in_img, st = test_voxels_on_mask(voxels, P, mask, outside_policy=params["outside_policy"])
+
 
     policy_note = "scavati" if params["outside_policy"] == "carve" else "mantenuti"
     print(f"\n=== Passi 2-3: Proiezione + test silhouette ({stem} | frame {frame_number} | {method.upper()}) ===")
     print(f"  posa valida:     {is_valid} | RMS: {err_rms:.2f} px | frame: {w}x{h} | ROI sil: {sil_params['roi']}")
-    print(
-        f"  area silhouette: {int((mask > 0).sum()):,} px | outside_policy: '{params['outside_policy']}' ({policy_note})")
-    print(f"  tempo test:      {dt_ms:.1f} ms")
+    print(f"  area silhouette: {int((mask > 0).sum()):,} px | outside_policy: '{params['outside_policy']}' ({policy_note})")
     print(f"  dietro camera:   {st['n_behind']:,} | x2: [{st['x2_min']:.1f}, {st['x2_max']:.1f}] mm")
     print(f"  fuori dal frame: {st['n_outside']:,} ({policy_note})")
     print(f"  sfondo/fuoriROI: {st['n_bg_or_out_roi']:,} (scavati)")
@@ -285,26 +314,174 @@ def inspect_single_frame(video_path, poses_path, calib_path, frame_number, metho
     cv2.imwrite(carve_path, carve_vis)
     print(f"  salvate verifiche in: {carve_path}")
 
+def carve_video(video_path, poses_path, calib_path, params, method="pnp", frame_step=1):
+    """Esegue lo space carving in streaming su tutti i frame validi del video."""
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    voxels, grid_shape = make_voxel_grid(params["x_range"], params["y_range"], params["z_range"], params["step"])
+    print_grid_info(voxels, grid_shape, params["step"], label=stem)
+
+    K, dist = load_calibration(calib_path)
+    poses = load_poses(poses_path)
+    proj_table = build_valid_projection_table(poses, K, method=method)
+    sil_params = silhouette_params_for(video_path)
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Impossibile aprire il video: {video_path}")
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    tot_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    map1, map2 = cv2.initUndistortRectifyMap(K, dist, None, K, (width, height), cv2.CV_16SC2)
+
+    n_initial = len(voxels)
+    active_idx = np.arange(n_initial, dtype=np.int32)
+    active_voxels = voxels
+    frames_used = 0
+    num = 0
+
+    print(f"\n=== Passo 4: Carving completo ({stem} | {method.upper()} | frame_step={frame_step}) ===")
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        num += 1
+
+        # Campionamento opzionale (es. frame_step=5 usa frame 1, 6, 11, ...)
+        if (num - 1) % frame_step != 0:
+            continue
+
+        P = proj_table.get(num)
+        if P is None:
+            continue
+
+        # Undistort + silhouette al volo
+        undistorted = cv2.remap(frame, map1, map2, cv2.INTER_LINEAR)
+        mask = compute_silhouette(undistorted, sil_params)["mask"]
+
+        # Proiezione e test dei soli voxel ancora vivi
+        keep, _, _, _, _ = test_voxels_on_mask(active_voxels, P, mask, outside_policy=params["outside_policy"])
+
+        active_voxels = active_voxels[keep]
+        active_idx = active_idx[keep]
+        frames_used += 1
+
+        if frames_used == 1 or frames_used % 100 == 0:
+            print(f"  frame {num:4d}/{tot_frames} (usati {frames_used:4d}) -> voxel vivi: {len(active_idx):,}")
+
+        if len(active_idx) == 0:
+            print(f"  ATTENZIONE: tutti i voxel eliminati al frame {num}!")
+            break
+
+    cap.release()
+
+    # Ricostruisce la griglia booleana 3D (nx, ny, nz) utile al Passo 5 (superficie / PLY)
+    occupied = np.zeros(n_initial, dtype=bool)
+    occupied[active_idx] = True
+    occupied = occupied.reshape(grid_shape)
+
+    return {
+        "stem": stem,
+        "method": method,
+        "voxels": active_voxels,
+        "occupied": occupied,
+        "grid_shape": np.array(grid_shape, dtype=np.int32),
+        "x_range": np.array(params["x_range"], dtype=np.float32),
+        "y_range": np.array(params["y_range"], dtype=np.float32),
+        "z_range": np.array(params["z_range"], dtype=np.float32),
+        "step": float(params["step"]),
+        "n_initial": n_initial,
+        "frames_used": frames_used,
+    }
+
+def summarize_and_save_carving(res, out_dir):
+    """Stampa il riepilogo del Passo 4 (volume, bounding box, controllo bordi) e salva .npz."""
+    vox = res["voxels"]
+    n_final = len(vox)
+    n_init = res["n_initial"]
+    step = res["step"]
+    vol_cm3 = n_final * (step ** 3) / 1000.0
+
+    print(f"\n=== Riepilogo carving ({res['stem']} | {res['method'].upper()}) ===")
+    print(f"  frame usati:        {res['frames_used']}")
+    print(f"  voxel finali:       {n_final:,} / {n_init:,} ({100.0 * n_final / n_init:.2f}%)")
+    print(f"  volume visual hull: {vol_cm3:.1f} cm^3  (passo {step} mm)")
+
+    if n_final > 0:
+        mins = vox.min(axis=0)
+        maxs = vox.max(axis=0)
+        dims = maxs - mins
+        print(f"  bounding box [mm]:  X [{mins[0]:.1f}, {maxs[0]:.1f}] ({dims[0]:.1f}) | "
+              f"Y [{mins[1]:.1f}, {maxs[1]:.1f}] ({dims[1]:.1f}) | "
+              f"Z [{mins[2]:.1f}, {maxs[2]:.1f}] ({dims[2]:.1f})")
+
+        eps = 0.5 * step
+        clipped = []
+        if mins[0] <= res["x_range"][0] + eps: clipped.append("Xmin")
+        if maxs[0] >= res["x_range"][1] - eps: clipped.append("Xmax")
+        if mins[1] <= res["y_range"][0] + eps: clipped.append("Ymin")
+        if maxs[1] >= res["y_range"][1] - eps: clipped.append("Ymax")
+        if maxs[2] >= res["z_range"][1] - eps: clipped.append("Zmax")
+        if clipped:
+            print(f"  ATTENZIONE: la ricostruzione tocca i bordi della griglia: {', '.join(clipped)}")
+        else:
+            print("  controllo bordi:    OK (nessun taglio su Xmin/Xmax/Ymin/Ymax/Zmax)")
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f"carving_{res['stem']}_{res['method']}.npz")
+    np.savez_compressed(
+        out_path,
+        voxels=res["voxels"],
+        occupied=res["occupied"],
+        grid_shape=res["grid_shape"],
+        x_range=res["x_range"],
+        y_range=res["y_range"],
+        z_range=res["z_range"],
+        step=np.float32(res["step"]),
+    )
+    print(f"  risultato salvato in: {out_path}")
+    return out_path
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Space carving - Passi 1-3: griglia, proiezione e test silhouette")
-    parser.add_argument("--video", default="data/obj01.mp4")
+    parser = argparse.ArgumentParser(description="Space carving - Passi 1-4")
+    parser.add_argument("--videos", "--video", nargs="+", default=["data/obj01.mp4"], dest="videos")
     parser.add_argument("--poses", default="results/poses.npz")
     parser.add_argument("--calib", default="results/calibration.npz")
-    parser.add_argument("--frame", type=int, default=200, help="numero del frame (1 = il primo)")
+    parser.add_argument("--all", action="store_true", help="esegue il carving completo su tutto il video")
+    parser.add_argument("--frame", type=int, default=200, help="frame da ispezionare senza --all (1 = il primo)")
     parser.add_argument("--method", default="pnp", choices=["pnp", "h"], help="pose PnP o omografia H")
     parser.add_argument("--step", type=float, default=None, help="override passo voxel [mm]")
     parser.add_argument("--z-min", type=float, default=None, help="override Zmin [mm]")
     parser.add_argument("--outside", default=None, choices=["carve", "keep"], help="politica voxel fuori immagine")
-    parser.add_argument("--out-dir", default="results/carving_debug")
+    parser.add_argument("--frame-step", type=int, default=1, help="usa 1 frame ogni N (default: 1 = tutti)")
+    parser.add_argument("--out-dir", default="results/carving")
     args = parser.parse_args()
 
-    inspect_single_frame(
-        args.video, args.poses, args.calib,
-        frame_number=args.frame, method=args.method,
-        step_override=args.step, z_min_override=args.z_min,
-        outside_override=args.outside, out_dir=args.out_dir,
-    )
+    multi_video = len(args.videos) > 1
+    for video_path in args.videos:
+        params = params_for(video_path)
+        if args.step is not None:
+            params["step"] = args.step
+        if args.z_min is not None:
+            params["z_range"] = (args.z_min, params["z_range"][1])
+        if args.outside is not None:
+            params["outside_policy"] = args.outside
+
+        poses_path = resolve_poses_path(video_path, args.poses, multi_video=multi_video)
+
+        if args.all:
+            res = carve_video(
+                video_path, poses_path, args.calib, params,
+                method=args.method, frame_step=args.frame_step,
+            )
+            summarize_and_save_carving(res, args.out_dir)
+        else:
+            inspect_single_frame(
+                video_path, poses_path, args.calib,
+                frame_number=args.frame, method=args.method,
+                params=params, out_dir="results/carving_debug",
+            )
 
 
 if __name__ == "__main__":
