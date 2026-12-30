@@ -1,24 +1,24 @@
 """
-silhouette.py -- maschera (silhouette) dell'oggetto in ogni frame, per lo space carving.
+mask (silhouette) of the object in each frame, for space carving.
 
-Idea: lo sfondo e' un telo blu quasi uniforme. Per ogni pixel si misura QUANTO e' diverso dal telo,
-in unita' di "deviazione standard del telo":
-  - d_c : distanza di Mahalanobis della crominanza (a, b) dal colore medio del telo;
-  - z_L : quanto il pixel e' piu' CHIARO del telo (luminanza), in sigma. Serve per il bianco: un involucro
-          bianco o la testa bianca del tucano hanno una crominanza vicina a quella del grigio, ma una
-          luminanza molto piu' alta del telo.
-Un pixel e' oggetto se d_c supera la tolleranza della crominanza OPPURE z_L supera quella della luminanza.
-Le tolleranze NON sono scelte a mano: si ricavano dallo stesso telo (percentile 99.99 della distanza che i
-pixel di sfondo hanno dal modello, moltiplicato per un fattore di sicurezza).
+Idea: The background is an almost uniform blue cloth. For each pixel, we measure HOW MUCH it differs from the cloth,
+in units of “standard deviation of the cloth”:
+  - d_c : Mahalanobis distance of the chrominance (a, b) from the average color of the cloth;
+  - z_L: how much BRIGHTER the pixel is than the cloth (luminance), in sigma. This is used for white: a white
+          wrapper or the toucan’s white head have a chrominance close to that of gray, but a
+          luminance much higher than that of the cloth.
+A pixel is considered an object if d_c exceeds the chrominance tolerance OR z_L exceeds the luminance tolerance.
+The tolerances are NOT chosen manually: they are derived from the background image itself (the 99.99th percentile of the distance between
+background pixels and the model, multiplied by a safety factor).
 
-La maschera e' calcolata sull'immagine UNDISTORTA, la stessa in cui la matrice P = K[R|t] proietta i voxel.
-Con lo space carving gli errori hanno costi diversi: un pixel di oggetto dato per sfondo scava per sempre
-voxel veri, uno di sfondo dato per oggetto lascia solo qualche voxel in piu'. Per questo c'e' un margine.
+The mask is calculated on the UNDISTORTED image, the same one into which the matrix P = K[R|t] projects the voxels.
+With space carving, errors have different costs: a pixel mistaken for a background object permanently removes
+true voxels, while a background pixel mistaken for an object leaves only a few extra voxels. This is why there is a margin.
 
-Uso:
-    python silhouette.py --video data/obj01.mp4 --frame 200            # immagini di debug di un frame
-    python silhouette.py --video data/obj01.mp4 --all                  # statistiche su tutto il video
-    python silhouette.py --videos data/obj01.mp4 data/obj03.mp4 --all  # piu' video
+Usage:
+    python silhouette.py --video data/obj01.mp4 --frame 200            # debug images of a single frame
+    python silhouette.py --video data/obj01.mp4 --all                  # statistics on the entire video
+    python silhouette.py --videos data/obj01.mp4 data/obj03.mp4 --all  # multiple videos
 """
 import argparse
 import os
@@ -66,7 +66,6 @@ def params_for(video_path):
 
 
 # Background Template
-
 def convert_colorspace(bgr_img, space="lab"):
     """Converts a RGB frame to Lab or YUV (8-bit)."""
     if space not in COLORSPACES:
@@ -125,7 +124,6 @@ def estimate_background_model(bgr_img, params):
 
 
 # Score Map: How many times does the pixel exceed the background tolerance?
-
 def foreground_score(bgr_img, model, roi):
     """Score for each pixel in the ROI: max(d_c / tol_c, z_L / tol_L). A value greater than 1 means “not a sheet.”
 
@@ -141,7 +139,6 @@ def foreground_score(bgr_img, model, roi):
 
 
 # Cleaning the Mask
-
 def clean_mask(binary, params):
     """From a rough mask (0/255) to a clean silhouette.
 
@@ -194,7 +191,6 @@ def compute_silhouette(bgr_img, params, model=None):
 
 
 # Debug: images and prints
-
 def print_bg_model(model):
     """Print the statistics for the background model."""
     chans = COLORSPACES[model["space"]][1]
@@ -279,13 +275,11 @@ def inspect_frame(video_path, frame_number, K, dist, params, out_dir):
     area = int((mask > 0).sum())
     print(f"  silhouette: area {area} px | raw {int((res['raw'] > 0).sum())} px Before cleaning")
 
-    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_01_rects.png"),
-                draw_bg_rect(undistorted, params, f"{stem} f{frame_number}: green = background, light blue = ROI"))
+    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_01_rects.png"), draw_bg_rect(undistorted, params, f"{stem} f{frame_number}: green = background, light blue = ROI"))
     score_full = np.zeros(mask.shape, np.float32)
     score_full[y1:y2, x1:x2] = res["score"]
     cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_02_score.png"), colorize_score(score_full))
-    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_03_mask.png"),
-                make_mask_overlay(undistorted, mask, f"{stem} f{frame_number} | area={area}"))
+    cv2.imwrite(os.path.join(out_dir, f"{stem}_f{frame_number}_03_mask.png"), make_mask_overlay(undistorted, mask, f"{stem} f{frame_number} | area={area}"))
     bx1, by1, bx2, by2 = params["bg_rect"]
     score_bg = foreground_score(undistorted, res["model"], (bx1, by1, bx2, by2))[0]
     save_score_histogram(res["score"], score_bg, os.path.join(out_dir, f"{stem}_f{frame_number}_04_hist.png"))
@@ -293,7 +287,6 @@ def inspect_frame(video_path, frame_number, K, dist, params, out_dir):
 
 
 # The entire video
-
 def process_video(video_path, K, dist, params, max_frames=None, save_video=None, progress_every=100):
     """It calculates the silhouette of each frame and collects statistics on them (the masks are not saved:
     842 1920x1080 masks would take up about 1.7 GB; the carving process will retrieve them frame by frame)."""

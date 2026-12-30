@@ -46,7 +46,7 @@ def undistort_gray(frame, K, dist):
     return undistorted, gray
 
 
-# FIX: pose_pnp must receive the points (obj_pts, img_pts, K) like its callers use it. Before it took
+# pose_pnp must receive the points (obj_pts, img_pts, K) like its callers use it. Before it took
 # (K, gray) and ran the marker detection again inside: the detection is already done by the caller
 # (analyze_frame / report_single_frame), so every frame would be processed twice. One function, one job.
 def pose_pnp(obj_pts, img_pts, K):
@@ -238,10 +238,10 @@ def process_video(video_path, K, dist, markers, max_frames=None, show=False, pro
     from the beginning for each frame (as `read_frame` would do) would take a time proportional
     to the square of the number of frames."""
 
-    # FIX: the VideoCapture was opened twice (duplicated line)
+    # the VideoCapture was opened twice (duplicated line)
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        raise RuntimeError(f"Impossibile aprire il video: {video_path}")
+        raise RuntimeError(f"Unable to open the video: {video_path}")
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     tot_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -259,8 +259,6 @@ def process_video(video_path, K, dist, markers, max_frames=None, show=False, pro
         undistorted = cv2.remap(frame, map1, map2, cv2.INTER_LINEAR)
         gray = cv2.cvtColor(undistorted, cv2.COLOR_BGR2GRAY)
         res = analyze_frame(gray, markers, K, num_frame)
-        # FIX: append, not extend. extend(dict) adds the KEYS of the dictionary (strings) to the list,
-        # while we want one dictionary per frame.
         results.append(res)
 
         if show:
@@ -337,92 +335,92 @@ def validate_poses(a, min_marks=MIN_MARKS, max_rms=MAX_RMS, traj_tol=TRAJ_TOL, s
 
     return reason == "ok", reason
 
-# ATTENZIONE DA VERIFICARE SE TENERE
+
 
 def summarize(a, valid, reason):
-    """Statistiche del passo 5 (confronto PnP/H) e del passo 6 (scarti, traiettoria)."""
+    """Statistics for step 5 (PnP/H comparison) and step 6 (rejections, trajectory)."""
     n = len(a["frame"])
-    print(f"\n=== Riepilogo su {n} frame ===")
+    print(f"\n=== Summary over {n} frames ===")
     counts = {r: int((reason == r).sum()) for r in ["ok", "few_marks", "no_pose", "rms", "trajectory", "step"]}
-    print(f"frame validi: {counts['ok']}/{n} | scartati: " +
+    print(f"valid frames: {counts['ok']}/{n} | rejected: " +
           ", ".join(f"{r}={c}" for r, c in counts.items() if r != "ok" and c))
-    print(f"marche accettate per frame: media {a['n_marks'].mean():.1f}, min {a['n_marks'].min()}, max {a['n_marks'].max()}")
+    print(f"accepted markers per frame: mean {a['n_marks'].mean():.1f}, min {a['n_marks'].min()}, max {a['n_marks'].max()}")
 
     v = valid
     rp, rh = a["rms_pnp"][v], a["rms_h"][v]
-    print("\nErrore di riproiezione [px] sui frame validi:")
-    print(f"  PnP (IPPE):          media {rp.mean():.2f} | mediana {np.median(rp):.2f} | p95 {np.percentile(rp, 95):.2f} | max {rp.max():.2f}")
-    print(f"  Fattorizzazione H:   media {rh.mean():.2f} | mediana {np.median(rh):.2f} | p95 {np.percentile(rh, 95):.2f} | max {rh.max():.2f}")
-    print(f"  H meglio di PnP in {int((rh < rp).sum())} frame su {v.sum()}")
+    print("\nReprojection error [px] on valid frames:")
+    print(f"  PnP (IPPE):          mean {rp.mean():.2f} | median {np.median(rp):.2f} | p95 {np.percentile(rp, 95):.2f} | max {rp.max():.2f}")
+    print(f"  H factorization:     mean {rh.mean():.2f} | median {np.median(rh):.2f} | p95 {np.percentile(rh, 95):.2f} | max {rh.max():.2f}")
+    print(f"  H better than PnP in {int((rh < rp).sum())} frames out of {v.sum()}")
     d = a["rot_diff"][v]
-    print(f"Differenza di rotazione tra i due metodi [gradi]: mediana {np.median(d):.2f} | p95 {np.percentile(d, 95):.2f} | max {d.max():.2f}")
+    print(f"Rotation difference between the two methods [deg]: median {np.median(d):.2f} | p95 {np.percentile(d, 95):.2f} | max {d.max():.2f}")
 
     C = a["C"][v]
     radius = np.hypot(C[:, 0], C[:, 1])
     theta = np.degrees(np.unwrap(np.arctan2(C[:, 1], C[:, 0])))
     fr = a["frame"][v].astype(float)
     rate = np.polyfit(fr, theta, 1)[0]
-    print(f"\nCentro camera nel sistema del marker: raggio {radius.min():.1f}..{radius.max():.1f} mm | "
+    print(f"\nCamera center in marker frame: radius {radius.min():.1f}..{radius.max():.1f} mm | "
           f"Z {C[:, 2].min():.1f}..{C[:, 2].max():.1f} mm")
-    print(f"Rotazione: {rate:+.3f} gradi/frame -> {abs(rate) * (fr[-1] - fr[0]) / 360:.2f} giri nel video")
+    print(f"Rotation: {rate:+.3f} deg/frame -> {abs(rate) * (fr[-1] - fr[0]) / 360:.2f} turns in the video")
 
 
 def report_single_frame(args, K, dist, markers):
-    """Passi 1-4 su un solo frame, con tutte le stampe di controllo."""
+    """Steps 1-4 on a single frame, with all diagnostic printouts."""
     frame = read_frame(args.video, args.frame)
     undistorted, gray = undistort_gray(frame, K, dist)
 
     det = detect_markers_frame(gray, markers)
     obj_pts, img_pts = det["obj_pts"], det["img_pts"]
-    print(f"Frame {args.frame}: marche accettate = {len(det['seen_ids'])} "
+    print(f"Frame {args.frame}: accepted markers = {len(det['seen_ids'])} "
           f"| ids = {sorted(det['seen_ids'])}")
     print(f"obj_pts {obj_pts.shape} {obj_pts.dtype} | img_pts {img_pts.shape} {img_pts.dtype}")
 
     if len(obj_pts) < 4:
-        print("Troppi pochi punti per il PnP (servono almeno 4).")
+        print("Too few points for PnP (at least 4 required).")
         return
 
-    # ---- Passo 1: PnP ----
+    # ---- Step 1: PnP ----
     result = pose_pnp(obj_pts, img_pts, K)
     if result is None:
-        print("solvePnP non ha trovato una soluzione.")
+        print("solvePnP did not find a solution.")
         return
     R, tvec, rvec = result
 
     np.set_printoptions(suppress=True, precision=4)
-    print("\n--- Passo 1: PnP ---")
-    print("rvec (vettore di rotazione, 3x1):", rvec.ravel())
-    print("tvec (traslazione, mm):          ", tvec.ravel())
+    print("\n--- Step 1: PnP ---")
+    print("rvec (rotation vector, 3x1):", rvec.ravel())
+    print("tvec (translation, mm):       ", tvec.ravel())
     print("R =\n", R)
-    print(f"det(R) = {np.linalg.det(R):.6f}   (deve essere +1)")
-    print(f"||R^T R - I|| = {np.linalg.norm(R.T @ R - np.eye(3)):.2e}   (deve essere ~0)")
-    print(f"t_z = {tvec[2, 0]:.1f} mm   (deve essere > 0: il marker sta davanti alla camera)")
+    print(f"det(R) = {np.linalg.det(R):.6f}   (must be +1)")
+    print(f"||R^T R - I|| = {np.linalg.norm(R.T @ R - np.eye(3)):.2e}   (must be ~0)")
+    print(f"t_z = {tvec[2, 0]:.1f} mm   (must be > 0: marker is in front of the camera)")
 
-    # ---- Passo 2: errore di riproiezione e posizione della camera ----
+    # ---- Step 2: reprojection error and camera position ----
     errors = reprojection_errors(obj_pts, img_pts, R, tvec, K)
-    print("\n--- Passo 2 ---")
-    print(f"RMS errore di riproiezione = {rms(errors):.3f} px | "
-          f"media = {errors.mean():.3f} | massimo = {errors.max():.2f} px")
+    print("\n--- Step 2 ---")
+    print(f"Reprojection error RMS = {rms(errors):.3f} px | "
+          f"mean = {errors.mean():.3f} | max = {errors.max():.2f} px")
 
-    # Errore per marca: 5 punti consecutivi per ogni marca, nello stesso ordine di accepted_markers
+    # Error per marker: 5 consecutive points per marker, in the same order as accepted_markers
     per_mark = np.sqrt((errors.reshape(-1, 5) ** 2).mean(axis=1))
     ids = [marker_id for _, marker_id in det["accepted_markers"]]
     worst = int(np.argmax(per_mark))
-    print(f"marca peggiore: id {ids[worst]} con RMS {per_mark[worst]:.2f} px "
-          f"(media delle marche {per_mark.mean():.2f} px)")
+    print(f"worst marker: id {ids[worst]} with RMS {per_mark[worst]:.2f} px "
+          f"(marker mean {per_mark.mean():.2f} px)")
 
     C = camera_center(R, tvec)
-    print(f"centro camera nel sistema del marker C = ({C[0]:.1f}, {C[1]:.1f}, {C[2]:.1f}) mm")
-    print(f"  Z = {C[2]:.1f} mm (deve essere > 0) | raggio dall'asse Z = {np.hypot(C[0], C[1]):.1f} mm "
+    print(f"camera center in marker frame C = ({C[0]:.1f}, {C[1]:.1f}, {C[2]:.1f}) mm")
+    print(f"  Z = {C[2]:.1f} mm (must be > 0) | radius from Z axis = {np.hypot(C[0], C[1]):.1f} mm "
           f"| |t| = {np.linalg.norm(tvec):.1f} mm")
 
-    # ---- Passo 3: assi del sistema di riferimento ----
-    # Si disegna sul frame UNDISTORTO (a colori): la posa e' riferita a quell'immagine.
+    # ---- Step 3: coordinate frame axes ----
+    # Drawn on the UNDISTORTED (color) frame: the pose refers to that image.
     P = projection_matrix(K, R, tvec)
     diff_P = np.abs(project_points(obj_pts, R, tvec, K)
-                    - np.array([project_point(P, X) for X in obj_pts])).max()
-    print("\n--- Passo 3 ---")
-    print(f"differenza tra proiezione con (R, t, K) e con P = K[R|t] = {diff_P:.2e} px")
+- np.array([project_point(P, X) for X in obj_pts])).max()
+    print("\n--- Step 3 ---")
+    print(f"difference between projection with (R, t, K) and with P = K[R|t] = {diff_P:.2e} px")
 
     axes_img = undistorted.copy()
     draw_axes(axes_img, P)
@@ -430,32 +428,32 @@ def report_single_frame(args, K, dist, markers):
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     cv2.imwrite(args.out_axes, axes_img)
-    print(f"immagine salvata in {args.out_axes}")
+    print(f"image saved to {args.out_axes}")
     if args.show:
         cv2.namedWindow("pose_axes", cv2.WINDOW_NORMAL)
         cv2.imshow("pose_axes", axes_img)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
 
-    # ---- Passo 4: posa dalla fattorizzazione di H ----
-    print("\n--- Passo 4: fattorizzazione di H ---")
+    # ---- Step 4: pose from H factorization ----
+    print("\n--- Step 4: H factorization ---")
     result_h = pose_homography(obj_pts, img_pts, K)
     if result_h is None:
-        print("findHomography non ha trovato una soluzione.")
+        print("findHomography did not find a solution.")
         return
     R_h, t_h = result_h
     errors_h = reprojection_errors(obj_pts, img_pts, R_h, t_h, K)
     C_h = camera_center(R_h, t_h)
     print(f"t = {t_h.ravel()}   (PnP: {tvec.ravel()})")
     print(f"det(R) = {np.linalg.det(R_h):.6f} | ||R^T R - I|| = {np.linalg.norm(R_h.T @ R_h - np.eye(3)):.2e}")
-    print(f"RMS errore di riproiezione = {rms(errors_h):.3f} px   (PnP: {rms(errors):.3f} px)")
-    print(f"centro camera C = ({C_h[0]:.1f}, {C_h[1]:.1f}, {C_h[2]:.1f}) mm")
-    print(f"differenza di rotazione tra H e PnP = {rotation_difference_deg(R, R_h):.2f} gradi")
+    print(f"Reprojection error RMS = {rms(errors_h):.3f} px   (PnP: {rms(errors):.3f} px)")
+    print(f"camera center C = ({C_h[0]:.1f}, {C_h[1]:.1f}, {C_h[2]:.1f}) mm")
+    print(f"rotation difference between H and PnP = {rotation_difference_deg(R, R_h):.2f} deg")
 
 
 def run_all(args, K, dist, markers):
-    """Passi 5-6: tutti i frame del video, confronto PnP/H, scarto dei frame cattivi, salvataggio."""
-    print(f"Analisi di {args.video} ...")
+    """Steps 5-6: all video frames, PnP/H comparison, bad frame rejection, saving."""
+    print(f"Analyzing {args.video} ...")
     results = process_video(args.video, K, dist, markers, max_frames=args.max_frames, show=args.show)
     a = stack_results(results)
     valid, reason = validate_poses(a, args.min_marks, args.max_rms, args.traj_tol, args.step_tol)
@@ -463,33 +461,33 @@ def run_all(args, K, dist, markers):
 
     bad = [(int(f), r) for f, r, v in zip(a["frame"], reason, valid) if not v]
     if bad:
-        print("\nfotogrammi scartati (primi 15):", bad[:15])
+        print("\nrejected frames (first 15):", bad[:15])
 
     out_dir = os.path.dirname(args.out)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     np.savez(args.out, valid=valid, reason=reason.astype(str), **a)
-    print(f"\nPose salvate in {args.out} (array 'valid' = frame da usare nel carving)")
+    print(f"\nPoses saved to {args.out} ('valid' array = frames to use in carving)")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Posa della camera dal marker: PnP e fattorizzazione di H")
+    parser = argparse.ArgumentParser(description="Camera pose from marker: PnP and H factorization")
     parser.add_argument("--video", default="data/obj01.mp4")
     parser.add_argument("--calib", default="results/calibration.npz")
     parser.add_argument("--all", action="store_true",
-                        help="analizza tutto il video (passi 5-6) invece di un solo frame")
-    # un solo frame (passi 1-4)
-    parser.add_argument("--frame", type=int, default=200, help="numero del frame (1 = il primo)")
-    parser.add_argument("--out-axes", default="results/pose_axes.png", help="immagine con gli assi disegnati")
-    # tutto il video (passi 5-6)
-    parser.add_argument("--max-frames", type=int, default=None, help="limite di frame (default: tutti)")
-    parser.add_argument("--out", default="results/poses.npz", help="file con le pose di tutti i frame")
-    parser.add_argument("--min-marks", type=int, default=MIN_MARKS, help="marche accettate minime per frame")
-    parser.add_argument("--max-rms", type=float, default=MAX_RMS, help="RMS massimo di PnP [px]")
+                        help="analyze the entire video (steps 5-6) instead of a single frame")
+    # single frame (steps 1-4)
+    parser.add_argument("--frame", type=int, default=200, help="frame number (1 = first)")
+    parser.add_argument("--out-axes", default="results/pose_axes.png", help="output image with drawn axes")
+    # entire video (steps 5-6)
+    parser.add_argument("--max-frames", type=int, default=None, help="frame limit (default: all)")
+    parser.add_argument("--out", default="results/poses.npz", help="output file with poses for all frames")
+    parser.add_argument("--min-marks", type=int, default=MIN_MARKS, help="minimum accepted markers per frame")
+    parser.add_argument("--max-rms", type=float, default=MAX_RMS, help="maximum PnP RMS [px]")
     parser.add_argument("--traj-tol", type=float, default=TRAJ_TOL,
-                        help="tolleranza su raggio e altezza del centro camera [mm]")
-    parser.add_argument("--step-tol", type=float, default=STEP_TOL, help="tolleranza sul salto angolare [gradi]")
-    parser.add_argument("--show", action="store_true", help="mostra le finestre di debug")
+                        help="tolerance on camera center radius and height [mm]")
+    parser.add_argument("--step-tol", type=float, default=STEP_TOL, help="tolerance on angular step [deg]")
+    parser.add_argument("--show", action="store_true", help="show debug windows")
     args = parser.parse_args()
 
     K, dist = load_calibration(args.calib)

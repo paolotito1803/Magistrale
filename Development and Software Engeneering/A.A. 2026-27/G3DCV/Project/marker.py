@@ -369,7 +369,7 @@ def draw_debug_frame(frame_undist, det, frame_idx, tot_frames):
         cv2.putText(debug_img, tag, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(debug_img, tag, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 140, 255), 1)
 
-    # Verde: markers accepted and collected in obj_pts / img_pts
+    # Green: markers accepted and collected in obj_pts / img_pts
     for pts, marker_id in det["accepted_markers"]:
         cv2.polylines(debug_img, [pts.astype(np.int32)], True, (0, 255, 0), 2)
         for k, label in enumerate(VERTEX_LABELS):
