@@ -1,0 +1,121 @@
+{
+  "video": "data/obj04.mp4",
+  "elapsed_seconds": 395.76,
+  "pose_estimation": {
+    "poses_file": "results\\video_4\\poses_obj04.npz",
+    "frames_total": 607,
+    "frames_valid": 607,
+    "rejected_counts": {
+      "few_marks": 0,
+      "no_pose": 0,
+      "rms": 0,
+      "trajectory": 0,
+      "step": 0
+    },
+    "markers_per_frame": {
+      "mean": 18.08,
+      "min": 15,
+      "max": 19
+    },
+    "rms_pnp_px": {
+      "mean": 1.7246,
+      "median": 1.6875,
+      "p95": 2.2548,
+      "max": 2.7293
+    },
+    "rms_homography_px": {
+      "mean": 2.1017,
+      "median": 2.0148,
+      "p95": 3.0136,
+      "max": 4.1807
+    },
+    "rotation_diff_deg": {
+      "median": 0.1959,
+      "p95": 0.4979,
+      "max": 0.786
+    },
+    "camera_trajectory_mm": {
+      "radius_min": 323.1,
+      "radius_max": 324.41,
+      "z_min": 135.94,
+      "z_max": 139.54,
+      "deg_per_frame": 0.9578,
+      "total_turns": 1.612
+    }
+  },
+  "space_carving": {
+    "carving_file": "results\\video_4\\carving_obj04_pnp.npz",
+    "method": "pnp",
+    "grid_shape": [
+      125,
+      157,
+      85
+    ],
+    "step_mm": 1.0,
+    "x_range_mm": [
+      -62.0,
+      62.0
+    ],
+    "y_range_mm": [
+      -78.0,
+      78.0
+    ],
+    "z_range_mm": [
+      88.0,
+      172.0
+    ],
+    "voxels_initial": 1668125,
+    "voxels_final": 48696,
+    "survival_pct": 2.919,
+    "volume_cm3": 48.7,
+    "bounding_box_mm": {
+      "x": [
+        -30.0,
+        27.0
+      ],
+      "y": [
+        -25.0,
+        27.0
+      ],
+      "z": [
+        88.0,
+        161.0
+      ]
+    }
+  },
+  "export": {
+    "occupied_voxels": 48696,
+    "surface_voxels": 9238,
+    "exposed_quad_faces": 14774,
+    "mesh_vertices": 59096,
+    "color": {
+      "mode": "video_rgb_median",
+      "color_step": 10,
+      "frames_sampled": 61,
+      "faces_foreground_valid_pct": 63.47,
+      "faces_visible_any_pct": 0.01,
+      "faces_voxel_fallback_pct": 36.52,
+      "faces_gray_pct": 0.0
+    },
+    "files": [
+      "results\\video_4\\carving_obj04_pnp_voxels.ply",
+      "results\\video_4\\carving_obj04_pnp_cubes.ply",
+      "results\\video_4\\carving_obj04_pnp_preview.png"
+    ]
+  },
+  "verification_checks": {
+    "reference_frame": 200,
+    "files": [
+      "results\\video_4\\checks\\01_marker_mask_obj04_f200.png",
+      "results\\video_4\\checks\\01_marker_detection_obj04_f200.png",
+      "results\\video_4\\checks\\01_marker_strips_obj04_f200.png",
+      "results\\video_4\\checks\\02_pose_axes_obj04_pnp_f200.png",
+      "results\\video_4\\checks\\03_silhouette_01_rects_obj04_f200.png",
+      "results\\video_4\\checks\\03_silhouette_02_score_obj04_f200.png",
+      "results\\video_4\\checks\\03_silhouette_03_mask_obj04_f200.png",
+      "results\\video_4\\checks\\03_silhouette_04_hist_obj04_f200.png",
+      "results\\video_4\\checks\\04_carving_grid_box_obj04_pnp_f200.png",
+      "results\\video_4\\checks\\04_carving_check_obj04_pnp_f200.png"
+    ]
+  }
+}
