@@ -7,10 +7,10 @@ import numpy as np
 
 
 def make_chessboard_object_points(cols, rows, square_size=1.0):
-    """Genera la griglia 3D (rows*cols, 3) sul piano Z=0 della scacchiera.
+    """Generate the 3D grid (rows*cols, 3) on the Z=0 plane of the chessboard.
 
-    Nota per l'orale: K, dist e l'errore di riproiezione in pixel sono
-    invarianti rispetto a square_size; la scala influisce solo su tvecs.
+    Note for the oral exam: K, dist, and the reprojection error in pixels are
+    invariant with respect to square_size; the scale affects only tvecs.
     """
     grid_y, grid_x = np.mgrid[0:rows, 0:cols]
     objp = np.zeros((rows * cols, 3), dtype=np.float32)
@@ -20,7 +20,7 @@ def make_chessboard_object_points(cols, rows, square_size=1.0):
 
 
 def compute_per_view_errors(objpoints, imgpoints, rvecs, tvecs, K, dist):
-    """Calcola l'errore RMS di riproiezione [px] per ogni singola vista valida."""
+    """Calculate the RMS reprojection error [px] for each valid view."""
     errors = []
     for objp, imgp, rvec, tvec in zip(objpoints, imgpoints, rvecs, tvecs):
         proj, _ = cv2.projectPoints(objp, rvec, tvec, K, dist)
@@ -31,24 +31,20 @@ def compute_per_view_errors(objpoints, imgpoints, rvecs, tvecs, K, dist):
 
 
 def save_calibration_check(frame, corners, pattern_size, K, dist, out_path):
-    """Salva un confronto affiancato tra frame originale (con corner) e undistorted."""
+    """Save a side-by-side comparison of the original frame (with corners) and the undistorted frame."""
     orig = frame.copy()
     cv2.drawChessboardCorners(orig, pattern_size, corners, True)
 
-    # Usa K come newCameraMatrix per restare coerenti con marker.py e pose.py
+    # Use K as newCameraMatrix to maintain consistency with marker.py and pose.py
     undist = cv2.undistort(frame, K, dist, None, K)
 
-    cv2.putText(orig, "Originale + corner rilevati", (16, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
-    cv2.putText(orig, "Originale + corner rilevati", (16, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
-    cv2.putText(undist, "Undistorted (newCameraMatrix = K)", (16, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
-    cv2.putText(undist, "Undistorted (newCameraMatrix = K)", (16, 36),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+    cv2.putText(orig, "Original + detected corners", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
+    cv2.putText(orig, "Original + detected corners", (16, 36),  cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+    cv2.putText(undist, "Undistorted (newCameraMatrix = K)", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
+    cv2.putText(undist, "Undistorted (newCameraMatrix = K)", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
 
     combined = np.hstack((orig, undist))
-    # Riduce leggermente se l'immagine affiancata e' molto larga
+    # It reduces the size slightly if the image next to it is very wide
     if combined.shape[1] > 1920:
         scale = 1920.0 / combined.shape[1]
         combined = cv2.resize(combined, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -57,19 +53,11 @@ def save_calibration_check(frame, corners, pattern_size, K, dist, out_path):
     cv2.imwrite(str(out_path), combined)
 
 
-def collect_chessboard_views(
-    video_path,
-    pattern_size,
-    objp,
-    target_samples=45,
-    min_views=20,
-    max_views=60,
-    show_debug=False,
-):
-    """Raccoglie in modo automatico viste della scacchiera distribuite nel video."""
+def collect_chessboard_views(video_path, pattern_size, objp, target_samples=45, min_views=20, max_views=60, show_debug=False):
+    """It automatically captures views of the chessboard distributed across the video."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        raise RuntimeError(f"Impossibile aprire il video di calibrazione: {video_path}")
+        raise RuntimeError(f"Unable to open the calibration video: {video_path}")
 
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -92,7 +80,7 @@ def collect_chessboard_views(
         if step2 > 1:
             steps.append(1)
 
-    collected = []  # lista di tuple (frame_idx, corners)
+    collected = []  # list of tuples (frame_idx, corners)
     checked_indices = set()
     sample_frame = None
     sample_corners = None
@@ -123,7 +111,7 @@ def collect_chessboard_views(
             if not found:
                 continue
 
-            # Raffinamento sub-pixel degli angoli interni della scacchiera
+            # Sub-pixel refinement of the inner corners of the chessboard
             corners_sub = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
             collected.append((frame_idx, corners_sub))
             found_this_pass += 1
@@ -150,14 +138,14 @@ def collect_chessboard_views(
                     break
 
         cap.release()
-        print(f"Pass {pass_idx} (step={step}): +{found_this_pass} viste valide (totale={len(collected)})")
+        print(f"Pass {pass_idx} (step={step}): +{found_this_pass} valid view (total={len(collected)})")
         if len(collected) >= min_views:
             break
 
     if show_debug:
         cv2.destroyAllWindows()
 
-    # Ordina cronologicamente e, se troppe viste, sottocampiona in modo uniforme
+    # Sort chronologically, and if there are too many views, subsample uniformly
     collected.sort(key=lambda item: item[0])
     if len(collected) > max_views:
         keep_idx = np.linspace(0, len(collected) - 1, max_views, dtype=int)
@@ -175,35 +163,25 @@ def calibrate(args):
     objp = make_chessboard_object_points(args.cols, args.rows, args.square_size)
 
     objpoints, imgpoints, frame_indices, img_size, tot_frames, sample_frame, sample_corners = (
-        collect_chessboard_views(
-            video_path=args.video,
-            pattern_size=pattern_size,
-            objp=objp,
-            target_samples=args.target_samples,
-            min_views=args.min_views,
-            max_views=args.max_views,
-            show_debug=args.show_debug,
-        )
+        collect_chessboard_views(video_path=args.video, pattern_size=pattern_size, objp=objp, target_samples=args.target_samples, min_views=args.min_views, max_views=args.max_views, show_debug=args.show_debug)
     )
 
     width, height = img_size
     n_views = len(imgpoints)
     if n_views < args.min_views:
         raise RuntimeError(
-            f"Trovate solo {n_views} viste valide (minimo richiesto: {args.min_views}). "
-            f"Controlla percorso video o dimensioni scacchiera {pattern_size}."
+            f"Only {n_views} valid views were found (minimum required: {args.min_views}). "
+            f"Check the video path or chessboard size {pattern_size}."
         )
 
-    # FIX: di default si fissano p1 = p2 = 0 (CALIB_ZERO_TANGENT_DIST). Il vettore resta di 5 elementi
-    # [k1, k2, p1, p2, k3] ma si stimano solo i 3 termini radiali. Sui dati del progetto il modello
-    # a 5 parametri liberi ha lo stesso errore di riproiezione ma e' meno stabile: due calibrazioni
-    # indipendenti divergono molto di piu' (p1, p2 sono poco vincolati dalla scacchiera).
-    # Per ottenere il modello completo: --no-zero-tangent
+    # By default, p1 = p2 = 0 (CALIB_ZERO_TANGENT_DIST). The vector remains a 5-element vector
+    # [k1, k2, p1, p2, k3], but only the 3 radial terms are estimated. Based on the project data, the model
+    # with 5 free parameters has the same reprojection error but is less stable: two independent calibrations
+    # diverge much more (p1 and p2 are not strongly constrained by the grid).
+    # To obtain the complete model: --no-zero-tangent
     calib_flags = cv2.CALIB_ZERO_TANGENT_DIST if args.zero_tangent else 0
 
-    rms_error, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-        objpoints, imgpoints, (width, height), None, None, flags=calib_flags
-    )
+    rms_error, K, dist, rvecs, tvecs = cv2.calibrateCamera(objpoints, imgpoints, (width, height), None, None, flags=calib_flags)
 
     per_view_errors = compute_per_view_errors(objpoints, imgpoints, rvecs, tvecs, K, dist)
     per_view_stats = {
@@ -220,20 +198,10 @@ def calibrate(args):
     npz_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Formato NumPy usato direttamente da marker.py e pose.py
-    np.savez(
-        npz_path,
-        K=K,
-        dist=dist,
-        error=np.float64(rms_error),
-        per_view_errors=per_view_errors,
-        frame_indices=np.array(frame_indices, dtype=np.int32),
-        width=np.int32(width),
-        height=np.int32(height),
-        num_views=np.int32(n_views),
-        pattern_size=np.array(pattern_size, dtype=np.int32),
-        zero_tangent_dist=bool(args.zero_tangent),
-    )
+    np.savez(npz_path, K=K, dist=dist, error=np.float64(rms_error), per_view_errors=per_view_errors,
+             frame_indices=np.array(frame_indices, dtype=np.int32), width=np.int32(width), height=np.int32(height),
+             num_views=np.int32(n_views), pattern_size=np.array(pattern_size, dtype=np.int32),
+             zero_tangent_dist=bool(args.zero_tangent))
 
     json_data = {
         "video": args.video,
@@ -256,15 +224,15 @@ def calibrate(args):
     if sample_frame is not None and sample_corners is not None:
         save_calibration_check(sample_frame, sample_corners, pattern_size, K, dist, check_path)
 
-    print("\n=== Riepilogo calibrazione ===")
-    print(f"Video: {args.video} | Risoluzione: {width}x{height} | Frame totali: {tot_frames}")
-    print(f"Scacchiera (angoli interni): {pattern_size} | Viste usate: {n_views}")
-    print(f"Modello distorsione: {'3 radiali (p1=p2=0)' if args.zero_tangent else '5 parametri (k1,k2,p1,p2,k3)'}")
+    print("\n=== Calibration summary ===")
+    print(f"Video: {args.video} | Resolution: {width}x{height} | Total frames: {tot_frames}")
+    print(f"Chessboard (inner corners): {pattern_size} | Views used: {n_views}")
+    print(f"Distortion model: {'3 radial (p1=p2=0)' if args.zero_tangent else '5 parameters (k1,k2,p1,p2,k3)'}")
     print(f"K =\n{K}")
     print(f"dist = {dist.ravel()}")
-    print(f"RMS globale [px]: {rms_error:.4f}")
+    print(f"Global RMS [px]: {rms_error:.4f}")
     print(
-        f"RMS per vista [px]: min={per_view_stats['min']:.4f} | "
-        f"mediana={per_view_stats['median']:.4f} | max={per_view_stats['max']:.4f}"
+        f"Per-view RMS [px]: min={per_view_stats['min']:.4f} | "
+        f"median={per_view_stats['median']:.4f} | max={per_view_stats['max']:.4f}"
     )
-    print(f"Salvati: {npz_path}, {json_path}, {check_path}")
+    print(f"Saved: {npz_path}, {json_path}, {check_path}")
