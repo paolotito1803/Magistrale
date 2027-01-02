@@ -75,6 +75,12 @@ def convert_colorspace(bgr_img, space="lab"):
 
 def _chroma_distance(chroma, mean_ab, inv_cov_ab):
     """Mahalanobis distance (a, b) from the mean color: sqrt(diff^T C^-1 diff), for each pixel."""
+    # Use Mahalanobis instead of Euclidean distance because background chroma (a, b)
+    # is usually anisotropic and correlated (different spread per channel and skewed
+    # by lighting/sensor noise). Weighting by C^-1 turns the circular threshold into
+    # an ellipse aligned with the background distribution: normal variance directions
+    # are down-weighted, while true foreground deviations along tighter axes stand out.
+    # It also normalizes the distance into standard-deviation units across scenes.
     diff = chroma - mean_ab
     d2 = (diff[..., 0] ** 2 * inv_cov_ab[0, 0]
           + 2.0 * diff[..., 0] * diff[..., 1] * inv_cov_ab[0, 1]
@@ -145,7 +151,7 @@ def clean_mask(binary, params):
     1. opening       : removes isolated specks (background noise)
     2. closing       : closes small holes and cracks inside the object
     3. components     : keeps only those with an area >= min_area (the object and the cup, not the specks)
-    4. fill    : fills internal holes (eyes, black lines, dark areas)
+    4. fill           : fills internal holes (eyes, black lines, dark areas)
     5. margin        : expands by `margin` px for safety
     """
     ko = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (params["open_size"],) * 2)

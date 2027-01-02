@@ -88,15 +88,14 @@ def reprojection_errors(obj_pts, img_pts, R, tvec, K):
     """Distance in pixels between the measured point and the reprojected point, for each point."""
     projected = project_points(obj_pts, R, tvec, K)   # (N, 2)
     diff = projected - img_pts.astype(np.float64)     # (N, 2): (du, dv) for each dot
-    # FIX: axis=1 -> one distance per point, shape (N,). Without it np.linalg.norm returns ONE number
-    # (the norm of the whole matrix), N times too big once squared: every frame would look "bad".
+
     return np.linalg.norm(diff, axis=1)
 
 
 def camera_center(R, tvec):
     """Position of the camera's optical center in the marker system.
     In the camera system, the center is the origin: 0 = R * C + t  ->  C = -R^T * t."""
-    return (-R.T @ np.asarray(tvec, dtype=np.float64).reshape(3, 1)).ravel()
+    return (-R.T @ np.asarray(tvec, dtype=np.float64).reshape(3, 1)).ravel() # - because we are inverting the point of view (where the camera is respect to the marker
 
 
 def rms(errors):
@@ -160,13 +159,10 @@ def pose_homography(obj_pts, img_pts, K):
 
     # r1 and r2 must be unit vectors: use their norms to recover the scale.
     # (With noise the two norms differ slightly, so we average them.)
-    # FIX: parentheses! "2.0 / a + b" is (2.0 / a) + b; we want 2.0 / (a + b)
     scale = 2.0 / (np.linalg.norm(a1) + np.linalg.norm(a2))
 
     # The sign of the scale is also unknown: the marker must be in front of
     # the camera, i.e. t_z > 0
-    # FIX: the third component has index 2 (a3[3] -> IndexError) and the sign must be flipped
-    # (before: "scale = scale" did nothing)
     if a3[2] < 0:
         scale = -scale
 
@@ -206,7 +202,7 @@ def analyze_frame(gray, markers, K, frame_number):
     }
 
     det = detect_markers_frame(gray, markers)
-    # FIX: the result must be stored in out["n_marks"] (before it went to det["n_markers"], which nobody
+    # the result must be stored in out["n_marks"] (before it went to det["n_markers"], which nobody
     # reads, so n_marks stayed 0 and validate_poses discarded every frame as "few_marks")
     out["n_marks"] = len(det["seen_ids"])
     obj_pts, img_pts = det["obj_pts"], det["img_pts"]

@@ -40,7 +40,7 @@ def create_marker_3d():
     markers = {}
     for i in range(24):
         # Increments of 15° clockwise around the outgoing Z-axis
-        theta = np.deg2rad(-i * 15.0)
+        theta = np.deg2rad(-i * 15.0) # rotation angle following a clockwise orderd
         c, s = np.cos(theta), np.sin(theta)
         R = np.array(
             [
@@ -49,11 +49,11 @@ def create_marker_3d():
                 [0.0, 0.0, 1.0],
             ],
             dtype=np.float32,
-        )
+        ) # elementary rotation matrix around Z
         markers[i] = {
             "vert": (vertices_0 @ R.T).astype(np.float32),
             "dots": (dots_0 @ R.T).astype(np.float32),
-        }
+        } # calculate the position of each marker => multiplication between vertexes and R transposed and the same for dots
 
     return markers
 
@@ -70,12 +70,12 @@ def correct_contours(candidates, min_sin_angle=0.05):
     for c in candidates:
         area = cv2.contourArea(c, oriented=True)
         if area == 0:
-            rejected.append(c.reshape(5, 2).astype(np.int32))
+            rejected.append(c.reshape(5, 2).astype(np.int32)) # c becomes a matrix 5 x 2
             continue
 
         pts = c.reshape(5, 2).astype(np.float32)
         if area > 0:
-            pts = pts[::-1].copy()
+            pts = pts[::-1].copy() # invert vertex order
 
         concave_candidates = []
         degenerate = False
@@ -85,20 +85,20 @@ def correct_contours(candidates, min_sin_angle=0.05):
             pt_curr = pts[k]
             pt_next = pts[(k + 1) % 5]
 
-            e1 = pt_curr - pt_prev
-            e2 = pt_next - pt_curr
+            e1 = pt_curr - pt_prev # vector of inlier side
+            e2 = pt_next - pt_curr # vector of outlier side
 
             cross = e1[0] * e2[1] - e1[1] * e2[0]
-            denom = float(np.linalg.norm(e1) * np.linalg.norm(e2))
-            if denom == 0.0:
+            denom = float(np.linalg.norm(e1) * np.linalg.norm(e2)) # product of side length
+            if denom == 0.0: # side coincides
                 degenerate = True
                 break
 
-            sin_angle = cross / denom
-            if abs(sin_angle) < min_sin_angle:
+            sin_angle = cross / denom # value of sin
+            if abs(sin_angle) < min_sin_angle: # no angle founded
                 degenerate = True
                 break
-            if sin_angle > 0.0:
+            if sin_angle > 0.0: # founded a concave vertex
                 concave_candidates.append(k)
 
         if not degenerate and len(concave_candidates) == 1:
@@ -128,7 +128,7 @@ def refine_corners(gray, sorted_markers, win_size=(5, 5), zero_zone=(-1, -1)):
         points = np.ascontiguousarray(pts, dtype=np.float32).reshape(-1, 1, 2).copy()
         cv2.cornerSubPix(gray, points, win_size, zero_zone, criteria)
         refined = points.reshape(5, 2)
-        shifts.append(np.linalg.norm(refined - pts, axis=1))
+        shifts.append(np.linalg.norm(refined - pts, axis=1)) # diff between the original value and the refined one using the norm
         refined_markers.append(refined)
 
     return refined_markers, shifts
@@ -149,53 +149,47 @@ def decode_marker(gray, refined_markers, W=200, H=50, dot_ts=(0.303, 0.439, 0.57
             [0, 0],  # B
         ],
         dtype=np.float32,
-    )
+    ) # rectangle vertexes
 
-    cy = H // 2
+    cy = H // 2 # median line
     results = []
     debug_rows = []
 
     for pts in refined_markers:
         src = pts[1:5].astype(np.float32)  # [E, D, C, B]
-        H_mat = cv2.getPerspectiveTransform(src, dst)
-        strip = cv2.warpPerspective(gray, H_mat, (W, H))
+        H_mat = cv2.getPerspectiveTransform(src, dst) # homography matrix of the 4 points
+        strip = cv2.warpPerspective(gray, H_mat, (W, H)) # apply H_mat to the img
 
         # The 15th percentile of the inner area always falls within the black portion of the mark
         # (even in marker 0, which has all 5 white circles, occupying ~18% of the area)
         inner = strip[6: H - 6, int(0.20 * W): W - 6]
         v_bg = float(np.percentile(inner, 15))
-        thresh = v_bg + min_contrast
+        thresh = v_bg + min_contrast # threshold
 
         bits = []
         means = []
         row_vis = cv2.cvtColor(strip, cv2.COLOR_GRAY2BGR)
 
         for t in dot_ts:
-            cx = int(round(t * (W - 1)))
+            cx = int(round(t * (W - 1))) # column of strip -> center
             patch = strip[
                 max(0, cy - patch_r): min(H, cy + patch_r + 1),
                 max(0, cx - patch_r): min(W, cx + patch_r + 1),
             ]
-            m = float(patch.mean())
+            m = float(patch.mean()) # mean brightness for each pixel
             b = 0 if m > thresh else 1
             means.append(round(m))
             bits.append(b)
 
             # Green = 0 (white circle detected), Red = 1 (black/absent)
             color = (0, 255, 0) if b == 0 else (0, 0, 255)
-            cv2.rectangle(
-                row_vis,
-                (cx - patch_r, cy - patch_r),
-                (cx + patch_r, cy + patch_r),
-                color,
-                1,
-            )
+            cv2.rectangle(row_vis, (cx - patch_r, cy - patch_r), (cx + patch_r, cy + patch_r), color, 1)
 
         # bit 0 = D1 (closest to the concave vertex A)
         marker_id = sum(b << k for k, b in enumerate(bits))
         results.append((marker_id, bits, means, v_bg))
 
-        row_vis = cv2.copyMakeBorder(row_vis, 0, 0, 0, 270, cv2.BORDER_CONSTANT, value=(30, 30, 30))
+        row_vis = cv2.copyMakeBorder(row_vis, 0, 0, 0, 270, cv2.BORDER_CONSTANT, value=(30, 30, 30)) # draw border
         cv2.putText(row_vis, f"ID={marker_id:2d} {bits} bg={v_bg:.0f}", (W + 8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
         cv2.putText(row_vis, f"m={means}", (W + 8, 39), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 200, 200), 1)
@@ -218,6 +212,8 @@ def filter_inconsistent_marks(cands, markers, ransac_thr=5.0, max_mark_err=8.0):
     cands: list of (pts 5x2, marker_id). Returns (accepted, rejected) where
     rejected = list of (pts, marker_id, “INC”).
     max_mark_err <= 0 disables the check; at least 3 markers are required for this to work.
+
+    markers must be in the same plane => vertexes connected with the img with a unique homography
     """
     if max_mark_err is None or max_mark_err <= 0 or len(cands) < 3:
         return cands, []
@@ -225,10 +221,14 @@ def filter_inconsistent_marks(cands, markers, ransac_thr=5.0, max_mark_err=8.0):
     obj_xy = np.vstack([markers[mid]["vert"][:, :2] for _, mid in cands]).astype(np.float32)
     img = np.vstack([pts for pts, _ in cands]).astype(np.float32)
 
+    # cv2.RANSAC, rather than classical least squares, is the key point: RANSAC repeatedly
+    # extracts random groups of 4 point pairs, calculates a test homography, and counts how
+    # many points in total fall within ransac_thr (5.0 px) of the predicted position
     H_plane, _ = cv2.findHomography(obj_xy, img, cv2.RANSAC, ransac_thr)
     if H_plane is None:
         return cands, []
 
+    # if marker respect the global plane
     proj = cv2.perspectiveTransform(obj_xy.reshape(-1, 1, 2), H_plane).reshape(-1, 2)
     err = np.linalg.norm(proj - img, axis=1).reshape(-1, 5)
     mark_err = np.sqrt((err ** 2).mean(axis=1))
@@ -263,14 +263,7 @@ def detect_markers_frame(
             bs = 3
         if bs % 2 == 0:
             bs += 1
-        mask = cv2.adaptiveThreshold(
-            frame_gray,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV,
-            bs,
-            C,
-        )
+        mask = cv2.adaptiveThreshold(frame_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, bs, C)
     else:
         _, mask = cv2.threshold(frame_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
@@ -295,13 +288,7 @@ def detect_markers_frame(
     valid_markers, rejected_geo = correct_contours(candidates)
     sorted_markers = sorting_vertexes(valid_markers)
     refined_markers, shifts = refine_corners(frame_gray, sorted_markers, win_size=win_size)
-    decoded, strip_mosaic = decode_marker(
-        frame_gray,
-        refined_markers,
-        patch_r=patch_r,
-        min_contrast=min_contrast,
-    )
-
+    decoded, strip_mosaic = decode_marker(frame_gray, refined_markers, patch_r=patch_r, min_contrast=min_contrast)
 
     obj_pts = []
     img_pts = []
@@ -487,19 +474,10 @@ def marker(args):
             frame_undistorted = cv2.remap(frame, map1, map2, cv2.INTER_LINEAR)
             frame_gray = cv2.cvtColor(frame_undistorted, cv2.COLOR_BGR2GRAY)
 
-            det = detect_markers_frame(
-                frame_gray,
-                markers,
-                use_adaptive=args.adaptive,
-                block_size=args.block_size,
-                C=args.C,
-                min_area=args.min_area,
-                max_area=args.max_area,
-                eps_factor=args.eps_factor,
-                win_size=(args.win_size, args.win_size),
-                min_contrast=args.min_contrast,
-                max_mark_err=args.max_mark_err,
-            )
+            det = detect_markers_frame(frame_gray, markers, use_adaptive=args.adaptive, block_size=args.block_size,
+                                       C=args.C, min_area=args.min_area, max_area=args.max_area,
+                                       eps_factor=args.eps_factor, win_size=(args.win_size, args.win_size),
+                                       min_contrast=args.min_contrast, max_mark_err=args.max_mark_err)
 
             accepted_counts.append(len(det["seen_ids"]))
             dups = sorted({mid for _, mid, reason in det["rejected_decoded"] if reason == "DUP"})

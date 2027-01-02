@@ -8,53 +8,74 @@ import numpy as np
 
 def make_chessboard_object_points(cols, rows, square_size=1.0):
     """Generate the 3D grid (rows*cols, 3) on the Z=0 plane of the chessboard.
-
+        rows*cols = internal number of angles, a dot in the 3D space with 3 coordinates (X, Y, Z) this is why 3
     Note for the oral exam: K, dist, and the reprojection error in pixels are
     invariant with respect to square_size; the scale affects only tvecs.
     """
-    grid_y, grid_x = np.mgrid[0:rows, 0:cols]
+    grid_y, grid_x = np.mgrid[0:rows, 0:cols] # make a 2D grid with dimension rows * cols
     objp = np.zeros((rows * cols, 3), dtype=np.float32)
-    objp[:, 0] = grid_x.ravel() * float(square_size)
+    objp[:, 0] = grid_x.ravel() * float(square_size) # creates a vector of the matrix
     objp[:, 1] = grid_y.ravel() * float(square_size)
     return objp
 
 
 def compute_per_view_errors(objpoints, imgpoints, rvecs, tvecs, K, dist):
-    """Calculate the RMS reprojection error [px] for each valid view."""
+    """Calculate the RMS reprojection error [px] for each valid view.
+    :objpoints = array 3D list (N, 3) with angles coordinates of the chessboard in Z=0
+    :imgpoints = array 2D list of pixel coordinates given by the images
+    :rvecs, :tvecs = rotation vectors and translation
+    :k = instrinc camera matrix
+    :dist = distortion array
+
+    Used to identify anomaly views, evaluate the stability of the calibration
+    """
     errors = []
     for objp, imgp, rvec, tvec in zip(objpoints, imgpoints, rvecs, tvecs):
-        proj, _ = cv2.projectPoints(objp, rvec, tvec, K, dist)
-        diff = imgp.reshape(-1, 2) - proj.reshape(-1, 2)
-        rms = float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1))))
+        proj, _ = cv2.projectPoints(objp, rvec, tvec, K, dist) # project 3D points into the img
+        diff = imgp.reshape(-1, 2) - proj.reshape(-1, 2) # Calculate the vector difference (Delta u, Delta v) in pixels between each detected corner and its reprojection.
+        rms = float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1)))) # sum over columns
         errors.append(rms)
     return np.array(errors, dtype=np.float64)
 
 
 def save_calibration_check(frame, corners, pattern_size, K, dist, out_path):
-    """Save a side-by-side comparison of the original frame (with corners) and the undistorted frame."""
+    """Save a side-by-side comparison of the original frame (with corners) and the undistorted frame.
+    Used for visual check
+    :frame = the first valid frame saved during view collection
+    :corners = sub-pixel-refined corners
+    :pattern_size = tuple (cols, rows)
+    :K, :dist :out_path (a pathlib.Path object)
+    """
     orig = frame.copy()
     cv2.drawChessboardCorners(orig, pattern_size, corners, True)
 
     # Use K as newCameraMatrix to maintain consistency with marker.py and pose.py
-    undist = cv2.undistort(frame, K, dist, None, K)
+    undist = cv2.undistort(frame, K, dist, None, K) # apply the optic distortion correction
 
     cv2.putText(orig, "Original + detected corners", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
     cv2.putText(orig, "Original + detected corners", (16, 36),  cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
     cv2.putText(undist, "Undistorted (newCameraMatrix = K)", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4)
     cv2.putText(undist, "Undistorted (newCameraMatrix = K)", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
 
-    combined = np.hstack((orig, undist))
+    combined = np.hstack((orig, undist)) # put horizontally 2 images
     # It reduces the size slightly if the image next to it is very wide
-    if combined.shape[1] > 1920:
+    if combined.shape[1] > 1920: # calculate tge scale factor if the width is bigger than 1920 (video)
         scale = 1920.0 / combined.shape[1]
-        combined = cv2.resize(combined, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        combined = cv2.resize(combined, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) # resizing of the img
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), combined)
 
 
 def collect_chessboard_views(video_path, pattern_size, objp, target_samples=45, min_views=20, max_views=60, show_debug=False):
-    """It automatically captures views of the chessboard distributed across the video."""
+    """It automatically captures views of the chessboard distributed across the video.
+    :video_path = path to the calibration
+    :video.pattern_size = tuple (cols, rows) containing the number of internal corners of the chessboard
+    :objp = matrix (rows*cols, 3) of the 3D coordinates of the chessboard on the Z = 0 plane
+    :target_samples = 45 the number of frames to attempt to sample in the first pass
+     :min_views = 20 minimum number of valid views required to stop the search
+     :max_views = 60 maximum number of views to return (if more are found, they are uniformly reduced)
+    """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Unable to open the calibration video: {video_path}")
@@ -64,24 +85,24 @@ def collect_chessboard_views(video_path, pattern_size, objp, target_samples=45, 
     tot_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
 
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001) # stop rule for the sub-pixel update
     cb_flags = (
         cv2.CALIB_CB_ADAPTIVE_THRESH
         | cv2.CALIB_CB_NORMALIZE_IMAGE
         | cv2.CALIB_CB_FAST_CHECK
-    )
+    ) # combine the 3 options of findChessboardCorners using 'OR'
 
-    step1 = max(1, tot_frames // max(1, target_samples)) if tot_frames > 0 else 30
+    step1 = max(1, tot_frames // max(1, target_samples)) if tot_frames > 0 else 30 # steps for the first iteration
     steps = [step1]
     if step1 > 1:
-        step2 = max(1, step1 // 3)
+        step2 = max(1, step1 // 3) # steps for the second iteration
         if step2 < step1:
             steps.append(step2)
         if step2 > 1:
             steps.append(1)
 
     collected = []  # list of tuples (frame_idx, corners)
-    checked_indices = set()
+    checked_indices = set() # saw frames
     sample_frame = None
     sample_corners = None
 
@@ -111,7 +132,7 @@ def collect_chessboard_views(video_path, pattern_size, objp, target_samples=45, 
             if not found:
                 continue
 
-            # Sub-pixel refinement of the inner corners of the chessboard
+            # Sub-pixel refinement of the inner corners of the chessboard using intensity gradient
             corners_sub = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
             collected.append((frame_idx, corners_sub))
             found_this_pass += 1
@@ -160,7 +181,7 @@ def collect_chessboard_views(video_path, pattern_size, objp, target_samples=45, 
 
 def calibrate(args):
     pattern_size = (args.cols, args.rows)
-    objp = make_chessboard_object_points(args.cols, args.rows, args.square_size)
+    objp = make_chessboard_object_points(args.cols, args.rows, args.square_size) # 3D grid
 
     objpoints, imgpoints, frame_indices, img_size, tot_frames, sample_frame, sample_corners = (
         collect_chessboard_views(video_path=args.video, pattern_size=pattern_size, objp=objp, target_samples=args.target_samples, min_views=args.min_views, max_views=args.max_views, show_debug=args.show_debug)
@@ -178,7 +199,6 @@ def calibrate(args):
     # [k1, k2, p1, p2, k3], but only the 3 radial terms are estimated. Based on the project data, the model
     # with 5 free parameters has the same reprojection error but is less stable: two independent calibrations
     # diverge much more (p1 and p2 are not strongly constrained by the grid).
-    # To obtain the complete model: --no-zero-tangent
     calib_flags = cv2.CALIB_ZERO_TANGENT_DIST if args.zero_tangent else 0
 
     rms_error, K, dist, rvecs, tvecs = cv2.calibrateCamera(objpoints, imgpoints, (width, height), None, None, flags=calib_flags)
